@@ -174,6 +174,16 @@ SURVIVAL_WIKI_URL = "http://localhost:8080"
 SURVIVAL_CTOS_MAP_URL = "http://localhost:8082/index.html"
 SURVIVAL_NAV_CMD = ["flatpak", "run", "app.organicmaps.desktop"]
 
+# Offline vector-map packs (WMP). The catalogue is a signed index.json listing the
+# continents offered for download; each entry carries a base_url under which its
+# pack.json + block files live. The index is signed with a dedicated ed25519 maps
+# key (public half below; the private half never leaves locosp's machine) — the
+# game refuses an unsigned or tampered catalogue. Both values are env-overridable
+# for a test host (WDGO_MAPS_CATALOG / WDGO_MAPS_PUBKEY).
+MAPS_CATALOG_URL = _env("WDGO_MAPS_CATALOG", default="https://host853548.iqhs.pl/wmp/index.json")
+MAPS_CATALOG_PUBKEY = _env("WDGO_MAPS_PUBKEY", default="966163d679180e22b775225ee50e7c652a5447cd05407e41b4bd8ea4af1ea3a4")
+MAPS_USER_AGENT = "WatchDogsGo-NG"
+
 # Sound notifications (terminal bell)
 SOUND_ENABLED = _env("WDG_SOUND", "JANOS_SOUND", default="1") != "0"
 

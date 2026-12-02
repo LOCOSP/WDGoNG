@@ -14,3 +14,7 @@ esptool>=5.0.0
 requests>=2.25.0          # WPA-sec and WiGLE uploads (upload_manager.py)
 meshtastic>=2.6.0        # native Meshtastic client (talks to meshtasticd, LoRa Mesh)
 segno            # QR for fleet-key export on the cluster screen (optional; falls back to a paste line)
+# WMP offline vector maps (block decode, zstd, polygon triangulation)
+numpy>=2.0
+zstandard>=0.22
+shapely>=2.1

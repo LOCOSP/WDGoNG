@@ -141,6 +141,7 @@ TABS = [
     ]),
     ("SNIFF", ICE, [
         ("1", "WiFi Wardrive",    "_wardrive_wifi",         "wardriving",   None),
+        ("m", "Multi-Card Monitor","_multicard_monitor",    "_multicard_mon", None),
         ("2", "BT Wardrive",      "_wardrive_bt",           "bt_scanning",  None),
         ("c", "Cluster Wardrive", "_cluster",               "_cluster_scr", None),
         ("k", "Import Fleet Key", "_fleet_import",          "_fleet_import", None),
@@ -191,7 +192,6 @@ TABS = [
         ("b", "USB",              "_toggle_usb",            "_usb_toggle",  None),
         ("w", "Whitelist",        "_whitelist",             "_wl_screen",   None),
         ("y", "Radio (WiFi card)","_radio_matrix",          "_radio_mx",    None),
-        ("m", "Multi-Card Monitor","_multicard_monitor",    "_multicard_mon", None),
         ("u", "Upload WPA-SEC",   "_wpasec_upload",         "_wpasec_up",   None),
         ("p", "Download WPA-SEC", "_wpasec_download",       "_wpasec_dl",   None),
         ("v", "Upload WiGLE",     "_wigle_upload",          "_wigle_up",    None),
@@ -201,6 +201,7 @@ TABS = [
         ("o", "Restore Data",     "_backup_import",         "_backup_imp",  None),
         ("s", "Session Data",     "_session_data",          "_session_data", None),
         ("c", "Captured Data",    "_captured_data",         "_captured_data", None),
+        ("a", "Offline Maps",     "_maps",                  "_maps",        None),
     ]),
     ("CRISIS", MAGENTA, [
         ("w", "Wikipedia (Kiwix)", "_srv_wiki",             "_srv_wiki",    None),
@@ -274,6 +275,7 @@ MENU_DESC = {
     "Restore Data": "Restore the newest ~/wdgo-backup file, then relaunch.",
     "Session Data": "Browse captured loot sessions; preview files or delete a session ([X]).",
     "Captured Data": "Captured credentials: Evil Twin / portal logins + WPA-sec cracked WiFi ([TAB] switch).",
+    "Offline Maps": "Download / manage offline vector-map packs (continents). The map renders from these; hand-copied packs are detected automatically.",
     # CRISIS
     "Wikipedia (Kiwix)": "Offline Wikipedia (Kiwix) in a kiosk browser.",
     "Offline Nav System": "WDGWorldMap - offline navigation (map + routing).",
@@ -499,6 +501,25 @@ def main():
     if bk is None:
         import backend as be
         bk = be.Backend()
+    # ---- WMP offline vector maps (<game>/maps/wmp/<pack>/). Packs and their block
+    #      indexes open in a background thread; GL is set up lazily on the first map
+    #      frame (render thread). Unique _wmp_* names: main() is one scope.
+    _wmp_state = {"map": None, "err": ""}
+
+    def _wmp_boot():
+        if os.environ.get("WDGO_NO_WMP"):               # perf baseline: the game without the map reader
+            _wmp_state["err"] = "disabled (WDGO_NO_WMP)"; return
+        try:
+            import pyray as _wmp_rl
+            from watchdogs.wmp_map import WmpMap
+            _wmp_obj = WmpMap(os.environ.get("WDGO_APP_DIR") or _ROOT, _wmp_rl)
+            if _wmp_obj.ok:
+                _wmp_state["map"] = _wmp_obj
+            else:
+                _wmp_state["err"] = "no map pack installed"
+        except Exception as _wmp_ex:
+            _wmp_state["err"] = "%s: %s" % (type(_wmp_ex).__name__, _wmp_ex)
+    threading.Thread(target=_wmp_boot, name="wmp-boot", daemon=True).start()
     if not _ld["connected"]:
         try: bk.connect()
         except Exception: pass
@@ -667,8 +688,11 @@ def main():
     clusters = []            # current geographic clusters (recomputed on zoom/move)
     cl_cache_key = None      # (zoom, center) the clusters were built for
     cl_cache_t = 0.0
+    _lc = {"n": -1, "valid": [], "med": None}   # loot filter cache: loot only grows, so key on length
     bm_cache = {}            # (z,x,y) -> loaded basemap GPU texture (None = missing)
-    basemap = Basemap(os.path.join(A, "map", "basemap.mbtiles")) if Basemap else None
+    # WMP maps replace the old raster world basemap (map/basemap.mbtiles): without an
+    # installed map pack the map is plain black (wmp-map branch)
+    basemap = None
     wl_screen = False        # whitelist editor
     radio_screen = False     # radio matrix (ESP32 vs host WiFi card)
     radio_sel = 0
@@ -700,6 +724,87 @@ def main():
     flash_screen = False     # ESP32 firmware flash board picker
     flash_sel = 0
     data_screen = False      # captured credentials viewer (Evil Twin + WPA-sec)
+    maps_screen = False      # offline-maps (WMP pack) download / manager screen
+    maps_sel = 0             # selected row in the pack list
+    maps_scroll = 0
+    maps_rows = []           # merged rows: [{id,name,release,status,bytes,...}]
+    maps_info = {}           # catalog source/signed/err
+    maps_free = 0            # free disk bytes
+    maps_dl = {}             # id -> wmp_download.Download (active downloads)
+    maps_msg = ("", True)    # (text, ok) status line
+    maps_confirm = None      # pending delete confirm: a pack dir name or None
+    # `snap` is a single immutable {packs, info} generation (swapped atomically, so
+    # maps_refresh never reads packs from one fetch with info from another).
+    # `live` holds the last LIVE pack list, kept separately from the per-try status,
+    # so repeated transient errors never erase a once-good catalogue.
+    maps_cat = {"snap": {"packs": [], "info": {"source": "placeholder", "err": "not loaded"}},
+                "live": None, "pending": False}
+    _maps_snap_seen = None   # the snap generation maps_refresh last merged
+
+    def _maps_catalog_fetch():
+        """Fetch the catalogue off the game thread (network can be slow/unset)."""
+        import watchdogs.wmp_download as _wd
+        try:
+            packs, info = _wd.catalog(timeout=6.0)
+        except Exception as _e:
+            packs, info = [], {"source": "placeholder", "err": str(_e)[:60]}
+        if info.get("source") == "live":
+            maps_cat["live"] = packs                  # remember the last good live list
+        shown = maps_cat["live"] if maps_cat["live"] is not None else packs
+        maps_cat["snap"] = {"packs": shown, "info": info}   # single atomic swap
+        maps_cat["pending"] = False
+
+    def maps_fetch_catalog():
+        if maps_cat["pending"]:
+            return
+        maps_cat["pending"] = True
+        threading.Thread(target=_maps_catalog_fetch, name="wmp-catalog", daemon=True).start()
+
+    def maps_refresh():
+        """Rebuild the pack list = last-fetched catalogue merged with installed (a
+        cheap disk scan). The catalogue itself is fetched in the background."""
+        nonlocal maps_rows, maps_info, maps_free, maps_sel, _maps_snap_seen
+        import watchdogs.wmp_download as _wd
+        app = os.environ.get("WDGO_APP_DIR") or _ROOT
+        inst = {p["dirname"]: p for p in _wd.installed(app)}   # keyed by on-disk folder
+        inst_by_id = {}
+        for p in inst.values():
+            inst_by_id.setdefault(p["id"], p)
+        snap = maps_cat["snap"]                        # one generation: packs + info together
+        _maps_snap_seen = snap
+        maps_info = snap["info"]
+        maps_free = _wd.disk_free(app)
+        rows = []
+        used = set()
+        for c in snap["packs"]:
+            pid = c["id"]; i = inst_by_id.get(pid)
+            if i: used.add(i["dirname"])
+            dl = maps_dl.get(pid)
+            if dl and dl.alive():
+                status = "downloading"
+            elif i and i.get("complete"):
+                status = "installed"
+            elif i:
+                status = "partial"
+            elif c.get("base_url"):
+                status = "available"
+            else:
+                status = "soon"          # listed but no download URL yet
+            rows.append({"id": pid, "dirname": (i or {}).get("dirname"), "name": c["name"],
+                         "release": (i or {}).get("release", "") or c.get("release", ""),
+                         "status": status,
+                         "bytes": (i or {}).get("bytes", 0),
+                         "size": c.get("total_bytes", 0) or (i or {}).get("bytes", 0),
+                         "base_url": c.get("base_url", ""), "entry": c})
+        for dn, i in inst.items():        # installed but not in the catalogue (hand-copied)
+            if dn in used:
+                continue
+            rows.append({"id": i["id"], "dirname": dn, "name": i["name"], "release": i["release"],
+                         "status": "installed" if i.get("complete") else "partial",
+                         "bytes": i["bytes"], "size": i["bytes"], "base_url": "", "entry": None})
+        maps_rows = rows
+        if maps_sel >= len(rows):         # list shrank -> keep the selection valid
+            maps_sel = max(0, len(rows) - 1)
     data_scroll = 0
     data_tab = 0             # 0 = Evil Twin / portal, 1 = WPA-sec cracked WiFi
     mc_region_screen = False  # MeshCore region picker
@@ -802,6 +907,7 @@ def main():
         nonlocal active_extra, _extras, sel
         nonlocal loot_screen, loot_detail, loot_preview, loot_log_sel, data_screen
         nonlocal mesh_screen, mesh_sel, mesh_pick, fleet_sel
+        nonlocal maps_screen, maps_sel, maps_scroll
         hk, label, cmd, skey, inp = item
         # During a flash, refuse any command that changes board power or resets it —
         # cutting USB power or rebooting mid-write bricks the run.
@@ -837,6 +943,11 @@ def main():
         # Captured Data = the captured-credentials viewer (also [P] on the map)
         if cmd == "_captured_data":
             data_screen = True; return True
+        # Offline Maps = download / manage WMP vector-map packs (continents)
+        if cmd == "_maps":
+            maps_screen = True; maps_sel = 0; maps_scroll = 0
+            maps_fetch_catalog(); maps_refresh()
+            return True
         # Import Fleet Key = text dialog for a WDGFLEET1 line (uConsole has no camera)
         if cmd == "_fleet_import":
             input_mode = "fleetkey"; input_item = item; fleet_import_msg = ("", True); return True
@@ -1120,18 +1231,28 @@ def main():
             else:
                 hi = mid - 1
         return s[:lo]
-    def halo(x, y, col, layers=((20, 26), (12, 34))):
-        begin_blend_mode(BLEND_ADDITIVE)
+    def halo(x, y, col, layers=((20, 26), (12, 34)), batched=False):
+        # batched=True: caller already opened a BLEND_ADDITIVE batch and will close
+        # it, so we skip the per-call begin/end (each blend-mode switch flushes the
+        # whole raylib render batch — a separate GPU draw + driver sync).
+        if not batched:
+            begin_blend_mode(BLEND_ADDITIVE)
         for rad, al in layers:
             draw_circle(int(x), int(y), rad, C(col.r, col.g, col.b, al))
-        end_blend_mode()
-    def gtext(f, s, x, y, sz, col, sp=1.0, g=55):
+        if not batched:
+            end_blend_mode()
+    def gtext(f, s, x, y, sz, col, sp=1.0, g=55, batched=False):
+        # batched=True: caller owns the BLEND_ADDITIVE batch (each blend switch
+        # flushes raylib's whole render batch), so draw only the glow copies here
+        # and let the caller lay the solid text over all of them afterwards.
         sz = sz * _scale_box[0]
-        begin_blend_mode(BLEND_ADDITIVE)
+        if not batched:
+            begin_blend_mode(BLEND_ADDITIVE)
         for ox, oy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
             draw_text_ex(f, s, Vector2(float(x + ox), float(y + oy)), float(sz), sp, C(col.r, col.g, col.b, g))
-        end_blend_mode()
-        draw_text_ex(f, s, Vector2(float(x), float(y)), float(sz), sp, col)
+        if not batched:
+            end_blend_mode()
+            draw_text_ex(f, s, Vector2(float(x), float(y)), float(sz), sp, col)
 
     def cyber_panel(x, y, w, h, col):
         """Cyberpunk overlay frame: dark fill + scanlines + glowing neon corner brackets."""
@@ -1626,7 +1747,7 @@ def main():
                           or mon_confirm is not None)
         if (not typing and not menu_open and not wl_screen and not flash_screen
                 and not mc_region_screen and not comp_screen and not scan_modal
-                and not radio_screen and not mon_screen       # modal: their own keys only
+                and not radio_screen and not mon_screen and not maps_screen  # modal: their own keys only
                 and not confirming):
             if is_key_pressed(KEY_G): field = not field
             if is_key_pressed(KEY_F): toggle_borderless_windowed()   # manual (dev/non-labwc)
@@ -1654,7 +1775,9 @@ def main():
             # map zoom
             # multiplicative zoom: fine steps up close, but can pull all the way out
             # to a whole-world view where the z0-6 offline basemap shows real detail
-            if is_key_pressed(KEY_EQUAL) or is_key_pressed(KEY_KP_ADD): zoom = min(1.9, zoom * 1.5)   # cap zoom-in at Block
+            if is_key_pressed(KEY_EQUAL) or is_key_pressed(KEY_KP_ADD):
+                # cap zoom-in at Block; with a vector map down to street level (~z16.5)
+                zoom = min(16.0 if _wmp_state["map"] is not None else 1.9, zoom * 1.5)
             if is_key_pressed(KEY_MINUS) or is_key_pressed(KEY_KP_SUBTRACT): zoom = max(0.0004, zoom / 1.5)  # zoom-out floor; basemap clamp stops it at the map edge
             if is_key_pressed(KEY_ZERO) or is_key_pressed(KEY_KP_0):
                 zoom = 1.0; map_pan[0] = map_pan[1] = 0.0          # recenter on YOU + reset zoom
@@ -1666,6 +1789,7 @@ def main():
             # cluster is selected/drilled the arrows navigate clusters.
             if (not loot_screen and not cluster_screen and not data_screen and not prox_screen
                     and not radio_screen and not mon_screen and not mesh_screen and not et_screen and not msg_screen
+                    and not maps_screen
                     and cluster_sel < 0 and not cluster_drill):
                 _ps = 12.0 / (9000.0 * max(0.0004, zoom))          # ~12 px/frame, in degrees (screen-constant)
                 if is_key_down(KEY_UP):    map_pan[0] += _ps
@@ -1786,6 +1910,42 @@ def main():
                         or is_key_pressed(KEY_ENTER) or is_key_pressed(KEY_SPACE)):
                     bk.radio_cycle(_rr[radio_sel][0])
             if is_key_pressed(KEY_R): bk.radio_detect_refresh()
+        if maps_screen:                        # offline-maps manager keys
+            _mn = len(maps_rows)
+            if maps_confirm is None:
+                if _mn:
+                    if is_key_pressed(KEY_DOWN): maps_sel = (maps_sel + 1) % _mn
+                    if is_key_pressed(KEY_UP):   maps_sel = (maps_sel - 1) % _mn
+                if is_key_pressed(KEY_R):
+                    maps_fetch_catalog(); maps_refresh(); maps_msg = ("refreshing...", True)
+                if _mn and (is_key_pressed(KEY_ENTER) or is_key_pressed(KEY_SPACE)):
+                    _row = maps_rows[maps_sel]; _pid = _row["id"]
+                    _d = maps_dl.get(_pid)
+                    if _d and _d.alive():
+                        _d.cancel(); maps_msg = ("canceling %s..." % _pid, True)
+                    elif _row["status"] in ("available", "partial") and _row.get("entry"):
+                        import watchdogs.wmp_download as _wd
+                        _app = os.environ.get("WDGO_APP_DIR") or _ROOT
+                        maps_dl[_pid] = _wd.Download(_app, _row["entry"]).start()
+                        maps_msg = ("downloading %s" % _row["name"], True); maps_refresh()
+                    elif _row["status"] == "soon":
+                        maps_msg = ("%s not downloadable yet (no host URL)" % _row["name"], False)
+                    elif _row["status"] == "installed":
+                        maps_msg = ("%s already installed" % _row["name"], True)
+                if _mn and is_key_pressed(KEY_X):
+                    _row = maps_rows[maps_sel]
+                    if _row["status"] in ("installed", "partial") and _row.get("dirname"):
+                        maps_confirm = _row["dirname"]
+                    else:
+                        maps_msg = ("nothing to delete", False)
+            else:                              # delete confirm
+                if is_key_pressed(KEY_Y):
+                    import watchdogs.wmp_download as _wd
+                    _app = os.environ.get("WDGO_APP_DIR") or _ROOT
+                    _ok, _m = _wd.delete_pack(_app, maps_confirm)
+                    maps_msg = (_m, _ok); maps_confirm = None; maps_refresh()
+                elif is_key_pressed(KEY_N):
+                    maps_confirm = None
         if mon_screen:                         # take a finished background inventory read
             _inv = bk.monitor_inventory()
             if _inv[0] != mon_inv_ver:
@@ -2073,7 +2233,7 @@ def main():
         # confirmation or the radio screens — opening the menu under them let B cut
         # USB power and R reboot the ESP32 while their own B/R keys were meant.
         if (is_key_pressed(KEY_TAB) and not et_screen and not msg_screen and not data_screen
-                and not flash_screen and not radio_screen and not mon_screen and not confirming):
+                and not flash_screen and not radio_screen and not mon_screen and not maps_screen and not confirming):
             menu_open = not menu_open
         if cluster_drill and not confirm_quit and not menu_open and not _radio_top:
             _dp = clusters[cluster_sel]["points"] if 0 <= cluster_sel < len(clusters) else []
@@ -2122,6 +2282,9 @@ def main():
                 mc_region_screen = False
             elif data_screen:
                 data_screen = False
+            elif maps_screen:
+                if maps_confirm is not None: maps_confirm = None
+                else: maps_screen = False
             elif flash_screen and not bk.flash_busy():
                 flash_screen = False
             elif radio_screen:
@@ -2394,20 +2557,29 @@ def main():
         # ---------- render scene into texture ----------
         begin_texture_mode(target)
         clear_background(VOID)
-        draw_rectangle_gradient_v(0, 0, W, H, BG0, BG1)
+        draw_rectangle(0, 0, W, H, C(4, 7, 11, 255))       # black map background (WMP draws on it)
 
         # ---------- GEOGRAPHIC MAP: loot clusters placed by GPS ----------
         lootpts = bk.loot_points()
-        # drop junk GPS reads (lat -94, null island, out-of-range)
-        valid = [p for p in lootpts
-                 if -90 <= p.get("lat", 0) <= 90 and -180 <= p.get("lon", 0) <= 180
-                 and not (abs(p.get("lat", 0)) < 1e-6 and abs(p.get("lon", 0)) < 1e-6)]
+        # drop junk GPS reads (lat -94, null island, out-of-range). Loot only ever
+        # grows, so recompute this (and the robust median) only when it changes —
+        # per frame it was ~8% of the render thread over ~17k points.
+        if len(lootpts) != _lc["n"]:
+            _lc["n"] = len(lootpts)
+            _lc["valid"] = [p for p in lootpts
+                            if -90 <= p.get("lat", 0) <= 90 and -180 <= p.get("lon", 0) <= 180
+                            and not (abs(p.get("lat", 0)) < 1e-6 and abs(p.get("lon", 0)) < 1e-6)]
+            if _lc["valid"]:
+                _slat = sorted(p["lat"] for p in _lc["valid"]); _slon = sorted(p["lon"] for p in _lc["valid"])
+                _lc["med"] = (_slat[len(_slat) // 2], _slon[len(_slon) // 2])
+            else:
+                _lc["med"] = None
+        valid = _lc["valid"]
         # center on the live GPS fix, else the median of captured points (robust)
         if bk.state and bk.state.gps_fix_valid:
             clat, clon = bk.state.gps_latitude, bk.state.gps_longitude
-        elif valid:
-            slat = sorted(p["lat"] for p in valid); slon = sorted(p["lon"] for p in valid)
-            clat = slat[len(slat) // 2]; clon = slon[len(slon) // 2]
+        elif _lc["med"]:
+            clat, clon = _lc["med"]
         else:
             clat = clon = 0.0
         _base_lat, _base_lon = clat, clon                 # your true position (avatar marker)
@@ -2539,10 +2711,20 @@ def main():
                         if len(bm_cache) <= 64:
                             break
 
-        # map grid backdrop
+        # ---- WMP vector map: under the game's grid / territory / markers ----
+        _wmp_m = _wmp_state["map"]
+        if _wmp_m is not None and not field:
+            try:
+                _wmp_m.draw(mcx, mcy, clon, clat, coslat, mscale, (mapx0, by0, W, by1), (W, H))
+            except Exception as _wmp_ex:              # a broken map never takes the game down
+                _wmp_state["err"] = "%s: %s" % (type(_wmp_ex).__name__, _wmp_ex)
+                _wmp_state["map"] = None
+
+        # map grid backdrop (only without a vector map)
         gcol = C(27, 39, 54, 140 if not field else 80)
-        for x in range(0, W, 92): draw_line(x, by0, x, by1, gcol)
-        for y in range(by0, by1, 92): draw_line(0, y, W, y, gcol)
+        if _wmp_m is None or field:
+            for x in range(0, W, 92): draw_line(x, by0, x, by1, gcol)
+            for y in range(by0, by1, 92): draw_line(0, y, W, y, gcol)
 
         # WDGWars territory: your team's held tiles (game-state decay_nearby) as
         # real map cells like the portal — a 0.01deg grid, ~20% team-colour fill +
@@ -2617,15 +2799,28 @@ def main():
             hack_prog = 0.0
 
         # ---- draw clusters (circle + count, color by type) ----
+        # Halo pass first: ALL cluster glows share ONE additive batch. In raylib each
+        # blend-mode switch flushes the render batch, so the old per-cluster halo()
+        # was hundreds of GPU flushes/frame at close zoom (clusters split to points).
+        # Halos are soft glows UNDER the markers, so drawing every halo before the
+        # bodies below is visually identical.
+        if not field and clusters:
+            begin_blend_mode(BLEND_ADDITIVE)
+            for cc in clusters:
+                _hb_cx = int(cc["x"]); _hb_cy = int(cc["y"]); _hb_cc = cc["color"]
+                if cc["count"] == 1:
+                    halo(_hb_cx, _hb_cy, _hb_cc, ((10, 20), (6, 28)), batched=True)
+                else:
+                    _hb_cr = cc["radius"]
+                    halo(_hb_cx, _hb_cy, _hb_cc, ((_hb_cr + 10, 20), (_hb_cr + 4, 28)), batched=True)
+            end_blend_mode()
         for idx, cc in enumerate(clusters):
             x, y = int(cc["x"]), int(cc["y"]); c = cc["color"]; cl_on = (idx == cluster_sel)
             rr = cc["radius"] if cc["count"] > 1 else 5
             if cc["count"] == 1:
-                if not field: halo(x, y, c, ((10, 20), (6, 28)))
                 draw_circle(x, y, 3, c)
             else:
                 r = cc["radius"]
-                if not field: halo(x, y, c, ((r + 10, 20), (r + 4, 28)))
                 draw_circle(x, y, r, C(c.r, c.g, c.b, 210))
                 draw_circle_lines(x, y, r, c)
                 lbl = str(cc["count"])
@@ -2729,25 +2924,37 @@ def main():
             text(mono, "ADS-B RADAR", _hx + 16, _ay, 16, TEAL)
             text(mono, _astat, _hx + 16, _ay + 20, 13, C(TEAL.r, TEAL.g, TEAL.b, 200))
         # MeshCore nodes that advertised a position: node glyph + name
-        for nd in bk.mc_nodes():
+        _hb_mc = list(bk.mc_nodes())
+        if not field and _hb_mc:                            # all node glows in one additive batch
+            begin_blend_mode(BLEND_ADDITIVE)
+            for nd in _hb_mc:
+                _hb_msx, _hb_msy = geo2scr(nd["lat"], nd["lon"])
+                if _onmap(_hb_msx, _hb_msy):
+                    halo(int(_hb_msx), int(_hb_msy), PURPLE, ((8, 20), (5, 28)), batched=True)
+            end_blend_mode()
+        for nd in _hb_mc:
             sx, sy = geo2scr(nd["lat"], nd["lon"])
             if not _onmap(sx, sy):
                 continue
             x, y = int(sx), int(sy)
-            if not field:
-                halo(x, y, PURPLE, ((8, 20), (5, 28)))
             draw_poly(Vector2(x, y), 4, 6, t * 40, PURPLE)      # diamond node
             draw_poly_lines_ex(Vector2(x, y), 4, 9, t * 40, 2, C(178, 59, 214, 150))
             text(mono, str(nd["name"])[:14], x + 11, y - 7, 13, PURPLE)
         # Meshtastic nodes: green hexagon (distinct from the MeshCore diamond)
         _mtcol = C(45, 220, 130)
-        for nd in bk.mt_nodes():
+        _hb_mt = list(bk.mt_nodes())
+        if not field and _hb_mt:                            # all node glows in one additive batch
+            begin_blend_mode(BLEND_ADDITIVE)
+            for nd in _hb_mt:
+                _hb_tsx, _hb_tsy = geo2scr(nd["lat"], nd["lon"])
+                if _onmap(_hb_tsx, _hb_tsy):
+                    halo(int(_hb_tsx), int(_hb_tsy), _mtcol, ((8, 20), (5, 28)), batched=True)
+            end_blend_mode()
+        for nd in _hb_mt:
             sx, sy = geo2scr(nd["lat"], nd["lon"])
             if not _onmap(sx, sy):
                 continue
             x, y = int(sx), int(sy)
-            if not field:
-                halo(x, y, _mtcol, ((8, 20), (5, 28)))
             draw_poly(Vector2(x, y), 6, 5, t * 30, _mtcol)       # hexagon node
             draw_poly_lines_ex(Vector2(x, y), 6, 9, t * 30, 2, C(45, 220, 130, 150))
             text(mono, str(nd["name"])[:14], x + 11, y - 7, 13, _mtcol)
@@ -3193,6 +3400,23 @@ def main():
         _zby = _cby - _zbh - 4                             # zoom hint stacked above it
         draw_rectangle(int(_zx) - 6, _zby, int(_zw) + 12, _zbh, C(5, 8, 13, 205))
         text(mono, _zh, _zx, _zby + 2, 14, ICE)
+        # "loading map..." hint: only while the WMP map still has blocks to build
+        # (resident < wanted, or a build queued). Bottom-LEFT of the map pane is taken
+        # by the service tray + PROX badges, so this sits bottom-RIGHT, stacked just
+        # above the zoom/cluster hints. Cheap dot spinner off `t`. Hidden otherwise;
+        # nothing drawn when there is no map.
+        if _wmp_m is not None and not field:
+            _hb_res = _wmp_m.stats.get("res", 0)
+            _hb_want = _wmp_m.stats.get("want", 0)
+            _hb_q = _wmp_m.stats.get("q", 0)
+            if _hb_res < _hb_want or _hb_q > 0:
+                _hb_txt = "loading map" + "." * (1 + int(t * 3) % 3)
+                _hb_lw = tw(mono, "loading map...", 16)     # fixed width so dots don't jiggle it
+                _hb_lx = W - _rm - _hb_lw
+                _hb_lh = line_h(16) + 2
+                _hb_ly = _zby - _hb_lh - 4
+                draw_rectangle(int(_hb_lx) - 6, _hb_ly, int(_hb_lw) + 12, _hb_lh, C(5, 8, 13, 205))
+                text(mono, _hb_txt, _hb_lx, _hb_ly + 2, 16, ICE)
         # (the "[TAB] MENU" overlay was removed here: it duplicated the "TAB=menu"
         # hint in the header hint row below and was drawn dark-on-dark over the map.)
         # last-action readout (top-left of map, so the bottom is free for badges) —
@@ -3449,11 +3673,14 @@ def main():
                     draw_ring(Vector2(cx + rf * 0.9, cy - rf), rf * 0.4,
                               rf * 0.4 + th, -55, 55, 12, col)
 
-            def _row(i, gx, cy, show_label):
+            def _row(i, gx, cy, show_label, phase="all"):
                 kind, lab, col, sub = items[i]
-                pa = int(26 + 20 * math.sin(t * 3 + i * 0.7))   # gentle live pulse
-                halo(gx, cy, col, ((int(r * 1.6), max(0, pa)),
-                                   (int(r * 1.0), max(0, pa // 2))))
+                if phase != "body":                         # halo phase (batched by caller)
+                    pa = int(26 + 20 * math.sin(t * 3 + i * 0.7))   # gentle live pulse
+                    halo(gx, cy, col, ((int(r * 1.6), max(0, pa)),
+                                       (int(r * 1.0), max(0, pa // 2))), batched=(phase == "halo"))
+                    if phase == "halo":
+                        return
                 _glyph(kind, gx, cy, col)
                 if show_label:
                     lx = gx - gs // 2 + gs + int(6 * sc)
@@ -3483,9 +3710,14 @@ def main():
                                                  float(grid_w + pad * 2),
                                                  float(grid_h + pad)), 0.16, 6,
                                        C(5, 8, 13, 205))
+                begin_blend_mode(BLEND_ADDITIVE)            # all tray halos in one batch
                 for i in range(shown):
                     c = i % cols_g; rr = i // cols_g
-                    _row(i, x0 + c * gstep + gcs // 2, ctop + rr * gstep + gcs // 2, False)
+                    _row(i, x0 + c * gstep + gcs // 2, ctop + rr * gstep + gcs // 2, False, "halo")
+                end_blend_mode()
+                for i in range(shown):
+                    c = i % cols_g; rr = i // cols_g
+                    _row(i, x0 + c * gstep + gcs // 2, ctop + rr * gstep + gcs // 2, False, "body")
             else:
                 # 1 or 2 labelled columns, each bottom-anchored, filling top->bottom
                 block_h = rows_per * rh + (rows_per - 1) * rgap
@@ -3495,12 +3727,20 @@ def main():
                                                  float(back_w + pad * 2),
                                                  float(block_h + pad)), 0.16, 6,
                                        C(5, 8, 13, 205))
+                begin_blend_mode(BLEND_ADDITIVE)            # all tray halos in one batch
                 for i in range(n):
                     c = i // rows_per; k = i % rows_per
                     rows_in_col = min(rows_per, n - c * rows_per)
                     ctop = bottom - (rows_in_col * rh + (rows_in_col - 1) * rgap)
                     gx = x0 + c * (colw + col_gap) + gs // 2
-                    _row(i, gx, ctop + k * (rh + rgap) + rh // 2, True)
+                    _row(i, gx, ctop + k * (rh + rgap) + rh // 2, True, "halo")
+                end_blend_mode()
+                for i in range(n):
+                    c = i // rows_per; k = i % rows_per
+                    rows_in_col = min(rows_per, n - c * rows_per)
+                    ctop = bottom - (rows_in_col * rh + (rows_in_col - 1) * rgap)
+                    gx = x0 + c * (colw + col_gap) + gs // 2
+                    _row(i, gx, ctop + k * (rh + rgap) + rh // 2, True, "body")
 
         if not field:
             _draw_service_tray()
@@ -3724,8 +3964,15 @@ def main():
         # HUD
         draw_rectangle(0, 0, W, HUD, C(10, 16, 24, 230)); draw_line(0, HUD, W, HUD, EDGE)
         lx = 20
-        for part, pc in (("Watch", MAGENTA), ("Dogs", TEAL), ("Go", MAGENTA)):
-            (gtext if not field else text)(dispB, part, lx, 15, 26, pc, 1)
+        _brand = (("Watch", MAGENTA), ("Dogs", TEAL), ("Go", MAGENTA))
+        if not field:                                   # all three glows in ONE additive batch...
+            begin_blend_mode(BLEND_ADDITIVE)
+            _blx = lx
+            for part, pc in _brand:
+                gtext(dispB, part, _blx, 15, 26, pc, 1, batched=True); _blx += tw(dispB, part, 26, 1)
+            end_blend_mode()
+        for part, pc in _brand:                         # ...then the solid letters over them
+            text(dispB, part, lx, 15, 26, pc, 1)
             lx += tw(dispB, part, 26, 1)
         cx0 = int(lx) + 28
         # Right limit for the status chips: the left edge of the @name badge (or of
@@ -3863,6 +4110,7 @@ def main():
         if int(t * 2) % 2 == 0:
             draw_rectangle(20 + int(tw(mono, " ", _tfs)) + 2, cary + 3, 10, int(_tfs * _scale_box[0]) - 3, TEAL)
 
+
         # STATUS (real loot counters: all-time totals + live session)
         tot = bk.totals()
         fi = tot.get("wardriving", 0) + len(bk.networks())
@@ -3901,7 +4149,7 @@ def main():
             _al = "ADS-B:%d" % adsb                  # aircraft logged so far (all sessions)
             text(mono, _al, _sx, sy + 10, 18, DIM)
             _sx += tw(mono, _al, 18) + 24
-        if bk.monitor_active():   # multi-card monitor test is live (SYSTEM > Multi-Card Monitor)
+        if bk.monitor_active():   # multi-card monitor test is live (SNIFF > Multi-Card Monitor)
             _mx = _sx
             text(mono, "MON:", _mx, sy + 10, 18, DIM)
             text(monoB, "TEST", _mx + tw(mono, "MON:", 18), sy + 10, 18, SUCCESS)
@@ -4387,6 +4635,109 @@ def main():
             text(mono, "[UP/DOWN] select    [ENTER] set & retune    [ESC] cancel", px0 + 28, py0 + int(ph) - 30, 15, GHOST)
 
         # CAPTURED DATA viewer — two tabs: Evil Twin / portal creds + WPA-sec cracks
+        if maps_screen:
+            # re-merge once the background catalogue fetch publishes a new snapshot
+            if maps_cat["snap"] is not _maps_snap_seen:
+                maps_refresh()
+            # poll active downloads: refresh the list when one finishes/errors
+            _finished = [pid for pid, d in maps_dl.items() if not d.alive()]
+            for pid in _finished:
+                _p = maps_dl[pid].progress()
+                if _p["state"] == "done": maps_msg = ("%s installed" % pid, True)
+                elif _p["state"] == "error": maps_msg = ("%s: %s" % (pid, _p["err"]), False)
+                elif _p["state"] == "canceled": maps_msg = ("%s canceled" % pid, False)
+                del maps_dl[pid]; maps_refresh()
+
+            def _gb(n):
+                if n <= 0: return "-"
+                if n >= 1 << 30: return "%.1f GB" % (n / (1 << 30))
+                if n >= 1 << 20: return "%.0f MB" % (n / (1 << 20))
+                return "%.0f KB" % (n / (1 << 10))
+            _ST = {"installed": (SUCCESS, "INSTALLED"), "available": (ICE, "AVAILABLE"),
+                   "downloading": (WARN, "DOWNLOADING"), "partial": (WARN, "PARTIAL"),
+                   "soon": (DIM, "SOON")}
+            draw_rectangle(0, 0, W, H, C(3, 5, 9, 215))
+            pw, ph = 960, 560; px0 = (W - pw) // 2; py0 = (H - ph) // 2
+            cyber_panel(px0, py0, pw, ph, ICE)
+            gtext(dispB, "OFFLINE MAPS", px0 + 28, py0 + 20, 24, HI, 1)
+            _src = "catalog: %s" % (maps_info.get("source", "?"))
+            if maps_info.get("source") == "live":
+                _src += "  (%s)" % ("signed" if maps_info.get("signed") else "unsigned")
+            elif maps_info.get("err"):
+                _src += "  - " + maps_info["err"]
+            text(mono, _src, px0 + 28, py0 + 56, 14, DIM)
+            text(mono, "free disk: " + _gb(maps_free),
+                 px0 + pw - 28 - tw(mono, "free disk: " + _gb(maps_free), 14), py0 + 56, 14, DIM)
+            # the map renderer failed to load (usually its Python deps aren't
+            # installed after a [U] that changed requirements) -> point at [R].
+            if _wmp_state.get("map") is None and (bk.deps_stale() or "Error" in (_wmp_state.get("err") or "")):
+                text(monoB, "map engine not loaded - run [R] reinstall deps in SYSTEM > Update Game",
+                     px0 + 28, py0 + 72, 14, WARN)
+                draw_line(px0 + 24, py0 + 94, px0 + pw - 24, py0 + 94, C(130, 220, 255, 120))
+            else:
+                draw_line(px0 + 24, py0 + 82, px0 + pw - 24, py0 + 82, C(130, 220, 255, 120))
+
+            ly = py0 + 98; rh = 52; maxrows = (py0 + ph - 70 - ly) // rh
+            maps_scroll = max(0, min(maps_scroll, max(0, len(maps_rows) - maxrows)))
+            if maps_sel < maps_scroll: maps_scroll = maps_sel
+            if maps_sel >= maps_scroll + maxrows: maps_scroll = maps_sel - maxrows + 1
+            for i, r in enumerate(maps_rows[maps_scroll:maps_scroll + maxrows]):
+                gi = maps_scroll + i; ry = ly + i * rh; on = gi == maps_sel
+                col, lbl = _ST.get(r["status"], (DIM, r["status"].upper()))
+                if on:
+                    draw_rectangle(px0 + 24, ry - 4, pw - 48, rh - 4, C(col.r, col.g, col.b, 26))
+                    draw_rectangle(px0 + 24, ry - 4, 3, rh - 4, col)
+                draw_circle(px0 + 44, ry + 14, 4, col)
+                text(monoB, r["name"], px0 + 62, ry, 20, HI if on else TXT)
+                _sub = "release %s" % (r["release"] or "?")
+                if r["status"] in ("installed", "partial"):
+                    _sub += "   on disk %s" % _gb(r["bytes"])
+                elif r["size"]:
+                    _sub += "   ~%s" % _gb(r["size"])
+                text(mono, _sub, px0 + 62, ry + 24, 14, DIM)
+                # status / progress at the right
+                d = maps_dl.get(r["id"])
+                if d and d.alive():
+                    p = d.progress()
+                    _bw = 220; _bx = px0 + pw - 40 - _bw; _byy = ry + 10
+                    draw_rectangle(_bx, _byy, _bw, 12, C(10, 16, 24, 255))
+                    draw_rectangle(_bx, _byy, int(_bw * p["frac"]), 12, WARN)
+                    draw_rectangle_lines_ex(Rectangle(_bx, _byy, _bw, 12), 1, C(col.r, col.g, col.b, 160))
+                    _pt = "%d%%  %s" % (int(p["frac"] * 100), _gb(p["done_bytes"]))
+                    text(mono, _pt, _bx + _bw - tw(mono, _pt, 13) + 0, ry - 2, 13, WARN)
+                else:
+                    _lw = int(tw(monoB, lbl, 14))
+                    draw_rectangle(px0 + pw - 40 - _lw - 16, ry + 6, _lw + 16, 22, C(col.r, col.g, col.b, 40))
+                    text(monoB, lbl, px0 + pw - 40 - _lw - 8, ry + 9, 14, col)
+
+            # footer: contextual key hints + status line
+            _fy = py0 + ph - 54
+            draw_line(px0 + 24, _fy, px0 + pw - 24, _fy, C(130, 220, 255, 90))
+            _row = maps_rows[maps_sel] if maps_rows else None
+            if _row:
+                _d = maps_dl.get(_row["id"])
+                if _d and _d.alive(): _hint = "[ENTER] cancel   [R] refresh   [ESC] back"
+                elif _row["status"] in ("available", "partial"): _hint = "[ENTER] download   [X] delete   [R] refresh   [ESC] back"
+                elif _row["status"] == "installed": _hint = "[X] delete   [R] refresh   [ESC] back"
+                else: _hint = "[R] refresh   [ESC] back"
+            else:
+                _hint = "[R] refresh   [ESC] back"
+            text(mono, _hint, px0 + 28, _fy + 16, 15, TXT)
+            if maps_msg[0]:
+                _mc = SUCCESS if maps_msg[1] else WARN
+                text(mono, clip_px(mono, maps_msg[0], 15, pw - 56), px0 + 28, _fy + 36, 15, _mc)
+            # delete confirm overlay
+            if maps_confirm is not None:
+                draw_rectangle(0, 0, W, H, C(3, 5, 9, 160))
+                bw, bhh = 560, 180; bx = (W - bw) // 2; byv = (H - bhh) // 2
+                cyber_panel(bx, byv, bw, bhh, WARN)
+                gtext(dispB, "DELETE MAP PACK?", bx + 30, byv + 22, 26, HI, 1)
+                text(mono, "Remove '%s' from disk (frees %s)." % (maps_confirm, _gb(
+                    next((r["bytes"] for r in maps_rows if r.get("dirname") == maps_confirm), 0))),
+                    bx + 30, byv + 66, 16, TXT)
+                text(monoB, "[Y] DELETE", bx + 30, byv + bhh - 44, 22, DANGER)
+                text(monoB, "[N] KEEP", bx + bw - 30 - tw(monoB, "[N] KEEP", 22), byv + bhh - 44, 22, TEAL)
+
         if data_screen:
             caps = bk.captures_all()
             crk = bk.cracked_wifi()
@@ -6143,6 +6494,11 @@ def main():
                 pass
     if basemap is not None:
         basemap.close()
+    if _wmp_state["map"] is not None:
+        try:
+            _wmp_state["map"].close()
+        except Exception:
+            pass
     bk.close(modules=quit_mode)     # 'off' | 'leave' | 'restore' per the quit prompt
     close_window()
 

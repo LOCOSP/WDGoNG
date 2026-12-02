@@ -1734,7 +1734,7 @@ class Backend:
         except Exception:
             return ""
 
-    # ---- Multi-card monitor (SYSTEM > Multi-Card Monitor) --------------------
+    # ---- Multi-card monitor (SNIFF > Multi-Card Monitor) --------------------
     # Test mode: picked cards go to monitor mode and hop channels, nothing is
     # captured yet. A root supervisor process owns the cards (see
     # watchdogs/monitor_supervisor.py); every call here returns at once.
