@@ -342,8 +342,9 @@ choose which radio serves what, or let `auto` keep the ESP32 as primary.
 
 - Live **GPS map** centered on you; discovered Wi-Fi/BLE plotted as geographic markers,
   grid-clustered as you zoom; a gorilla-operator avatar marks your position.
-- **Offline world basemap** — a bundled whole-world, ctOS-styled map renders under the
-  markers; **fully offline, anywhere on Earth**. Zoom out to a regional/world view; zoom in
+- **Offline vector maps (WMP)** — download real maps per continent from the in-game
+  catalogue (SYSTEM → Offline Maps): GPU-rendered streets, buildings and labels, **fully
+  offline** once downloaded. Without a pack the map pane is plain black. Zoom in
   **DISTRICT → STREET → BLOCK**.
 - **XP, hacker ranks & badges** — ranks climb `NOOB → … → GHOST → ZERO_DAY → … → FINAL_BOSS`.
 - **WDGWars account chip** in the top bar when linked.

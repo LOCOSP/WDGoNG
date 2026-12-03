@@ -111,10 +111,6 @@ if _ROOT not in sys.path:
 # NOTE: `backend` (as `be`) is imported INSIDE main(), right after the instant
 # pre-splash frame — its heavy managers import (serial/gps/network/loot + numpy)
 # is a big chunk of cold-start time, so we draw "INITIALIZING" first, then import.
-try:
-    from watchdogs.basemap import Basemap, lonlat_to_tile, tile_corner
-except Exception:
-    Basemap = None
 from watchdogs import channel_plan as chplan   # passive multi-card monitor channel plan (pure math, no radio)
 import wdgo_extras   # EXTRAS platform — pure stdlib, no raylib (see docs/EXTRAS_spec.md)
 import wdgo_extras_hub   # EXTRAS hub client (signed index, checksum-verified installs)
@@ -690,10 +686,7 @@ def main():
     cl_cache_key = None      # (zoom, center) the clusters were built for
     cl_cache_t = 0.0
     _lc = {"n": -1, "valid": [], "med": None}   # loot filter cache: loot only grows, so key on length
-    bm_cache = {}            # (z,x,y) -> loaded basemap GPU texture (None = missing)
-    # WMP maps replace the old raster world basemap (map/basemap.mbtiles): without an
-    # installed map pack the map is plain black (wmp-map branch)
-    basemap = None
+    # The world map is WMP vector packs on plain black (no raster basemap).
     wl_screen = False        # whitelist editor
     radio_screen = False     # radio matrix (ESP32 vs host WiFi card)
     radio_sel = 0
@@ -1775,11 +1768,11 @@ def main():
                 comp_screen = "gameupd"; comp_sel = 0; comp_scroll = 0; bk.check_game_update()
             # map zoom
             # multiplicative zoom: fine steps up close, but can pull all the way out
-            # to a whole-world view where the z0-6 offline basemap shows real detail
+            # to a whole-world view (installed WMP packs render; otherwise plain black)
             if is_key_pressed(KEY_EQUAL) or is_key_pressed(KEY_KP_ADD):
                 # cap zoom-in at Block; with a vector map down to street level (~z16.5)
                 zoom = min(16.0 if _wmp_state["map"] is not None else 1.9, zoom * 1.5)
-            if is_key_pressed(KEY_MINUS) or is_key_pressed(KEY_KP_SUBTRACT): zoom = max(0.0004, zoom / 1.5)  # zoom-out floor; basemap clamp stops it at the map edge
+            if is_key_pressed(KEY_MINUS) or is_key_pressed(KEY_KP_SUBTRACT): zoom = max(0.0004, zoom / 1.5)  # zoom-out floor
             if is_key_pressed(KEY_ZERO) or is_key_pressed(KEY_KP_0):
                 zoom = 1.0; map_pan[0] = map_pan[1] = 0.0          # recenter on YOU + reset zoom
             if is_key_pressed(KEY_HOME):
@@ -2596,19 +2589,6 @@ def main():
         clon = max(-180.0, min(180.0, clon + map_pan[1]))
         coslat = math.cos(math.radians(clat)) or 1.0
         _last_coslat = coslat
-        # clamp zoom-OUT so the world basemap always fills the map pane: stop the
-        # moment a map edge (lon +-180 / lat +-85) reaches the matching pane edge,
-        # so you can't pull out into empty void past the end of the map.
-        if basemap is not None and basemap.ok:
-            _cla = max(-84.9, min(84.9, clat)); _clo = max(-179.9, min(179.9, clon))
-            _ms_min = max(
-                (mcx - mapx0) / max(0.1, 180.0 + _clo) / coslat,   # west edge
-                (W - mcx) / max(0.1, 180.0 - _clo) / coslat,       # east edge
-                (mcy - by0) / max(0.1, 85.05 - _cla),              # north edge
-                (by1 - mcy) / max(0.1, 85.05 + _cla),              # south edge
-            )
-            if zoom < _ms_min / 9000.0:
-                zoom = _ms_min / 9000.0
         mscale = 9000.0 * zoom                               # screen px per degree
 
         def geo2scr(lat, lon):
@@ -2654,71 +2634,6 @@ def main():
             if cluster_sel >= len(clusters):
                 cluster_sel = -1
                 cluster_drill = False   # selected cluster vanished -> close its details too
-
-        # ---- ctOS offline basemap (whole-world z0-6 raster tiles from MBTiles).
-        #      Ground layer UNDER the grid/territory/markers. Each tile decodes to a
-        #      GPU texture ONCE and is cached + blitted every frame; new uploads are
-        #      capped per frame so panning/zooming never hitches. Tiles are drawn to
-        #      their own geo-corners via geo2scr, so adjacent tiles meet seamlessly. ----
-        if basemap is not None and basemap.ok and not field and mscale * coslat > 0.0:
-            _bz = int(round(math.log2(360.0 * mscale * coslat / 340.0)))
-            _bz = max(basemap.minzoom, min(basemap.maxzoom, _bz))
-            _bn = 1 << _bz
-            _lonw = clon + (mapx0 - mcx) / (mscale * coslat)
-            _lone = clon + (W - mcx) / (mscale * coslat)
-            _latn = clat - (by0 - mcy) / mscale
-            _lats = clat - (by1 - mcy) / mscale
-            _tx0, _ty0 = lonlat_to_tile(_lonw, _latn, _bz)
-            _tx1, _ty1 = lonlat_to_tile(_lone, _lats, _bz)
-            if _tx1 < _tx0: _tx0, _tx1 = _tx1, _tx0
-            if _ty1 < _ty0: _ty0, _ty1 = _ty1, _ty0
-            _tx0 = max(0, _tx0); _ty0 = max(0, _ty0)
-            _tx1 = min(_bn - 1, _tx1); _ty1 = min(_bn - 1, _ty1)
-            if (_tx1 - _tx0 + 1) * (_ty1 - _ty0 + 1) <= 80:          # sanity cap
-                begin_scissor_mode(mapx0, by0, W - mapx0, by1 - by0)
-                _ups = 0; _vis = set()
-                for _tx in range(_tx0, _tx1 + 1):
-                    for _ty in range(_ty0, _ty1 + 1):
-                        _key = (_bz, _tx, _ty); _vis.add(_key)
-                        if _key not in bm_cache:
-                            if _ups >= 4:                           # cap uploads/frame
-                                continue
-                            _data = basemap.tile(_bz, _tx, _ty)
-                            if not _data:
-                                bm_cache[_key] = None; continue
-                            try:
-                                _img = load_image_from_memory(".png", _data, len(_data))
-                                _t = load_texture_from_image(_img); unload_image(_img)
-                                set_texture_filter(_t, TEXTURE_FILTER_BILINEAR)
-                                bm_cache[_key] = _t; _ups += 1
-                            except Exception:
-                                bm_cache[_key] = None; continue
-                        _tex = bm_cache[_key]
-                        if _tex is None:
-                            continue
-                        _lo0, _la0 = tile_corner(_tx, _ty, _bz)          # NW corner
-                        _lo1, _la1 = tile_corner(_tx + 1, _ty + 1, _bz)  # SE corner
-                        _ax, _ay = geo2scr(_la0, _lo0)
-                        _bx, _by = geo2scr(_la1, _lo1)
-                        _dw = int(_bx - _ax) + 1; _dh = int(_by - _ay) + 1
-                        if _dw <= 0 or _dh <= 0:
-                            continue
-                        draw_texture_pro(_tex, Rectangle(0, 0, _tex.width, _tex.height),
-                                         Rectangle(int(_ax), int(_ay), _dw, _dh),
-                                         Vector2(0, 0), 0.0, WHITE)
-                end_scissor_mode()
-                if len(bm_cache) > 64:                              # evict off-screen
-                    for _k in list(bm_cache.keys()):
-                        if _k in _vis:
-                            continue
-                        _old = bm_cache.pop(_k)
-                        if _old is not None:
-                            try:
-                                unload_texture(_old)
-                            except Exception:
-                                pass
-                        if len(bm_cache) <= 64:
-                            break
 
         # ---- WMP vector map: under the game's grid / territory / markers ----
         _wmp_m = _wmp_state["map"]
@@ -6547,14 +6462,6 @@ def main():
         if shot and frame > 110:
             take_screenshot(shot); break
 
-    for _t in bm_cache.values():
-        if _t is not None:
-            try:
-                unload_texture(_t)
-            except Exception:
-                pass
-    if basemap is not None:
-        basemap.close()
     if _wmp_state["map"] is not None:
         try:
             _wmp_state["map"].close()
