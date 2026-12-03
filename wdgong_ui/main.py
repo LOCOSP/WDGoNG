@@ -679,6 +679,7 @@ def main():
     pending_scan_t = 0.0     # when that scan was launched (safety-net timer)
     zoom = 1.0               # map zoom factor
     map_pan = [0.0, 0.0]     # D-pad pan offset (dlat, dlon) added to your position; 0 recenters
+    _tray_rect = [None]      # last-frame service-tray bbox (x,y,w,h) so edge pointers can dodge it
     _last_coslat = 1.0       # last frame's cos(lat), so pan speed matches E-W on screen
     ZOOM_LABELS = [(0.6, "REGION"), (0.85, "CITY"), (1.0, "DISTRICT"),
                    (1.4, "STREET"), (1.9, "BLOCK"), (2.5, "CLOSE")]
@@ -1781,6 +1782,12 @@ def main():
             if is_key_pressed(KEY_MINUS) or is_key_pressed(KEY_KP_SUBTRACT): zoom = max(0.0004, zoom / 1.5)  # zoom-out floor; basemap clamp stops it at the map edge
             if is_key_pressed(KEY_ZERO) or is_key_pressed(KEY_KP_0):
                 zoom = 1.0; map_pan[0] = map_pan[1] = 0.0          # recenter on YOU + reset zoom
+            if is_key_pressed(KEY_HOME):
+                # recenter on YOU (live fix or last-known median) but KEEP the zoom (0 resets zoom too).
+                if (bk.state and bk.state.gps_fix_valid) or _lc["med"]:
+                    map_pan[0] = map_pan[1] = 0.0
+                else:
+                    bk.set_status("no position yet - can't recenter")
             # D-pad pans the map to explore away from your position (0 recenters).
             # Only on the bare map. Every screen that consumes the arrows itself must
             # be excluded, or the map pans behind it and ends up off-centre once it
@@ -2576,13 +2583,15 @@ def main():
                 _lc["med"] = None
         valid = _lc["valid"]
         # center on the live GPS fix, else the median of captured points (robust)
-        if bk.state and bk.state.gps_fix_valid:
+        _has_fix = bool(bk.state and bk.state.gps_fix_valid)
+        if _has_fix:
             clat, clon = bk.state.gps_latitude, bk.state.gps_longitude
         elif _lc["med"]:
             clat, clon = _lc["med"]
         else:
             clat = clon = 0.0
         _base_lat, _base_lon = clat, clon                 # your true position (avatar marker)
+        _has_pos = _has_fix or (_lc["med"] is not None)   # SOME position to show (live fix or last-known median)
         clat = max(-85.0, min(85.0, clat + map_pan[0]))   # D-pad pan shifts the VIEW center
         clon = max(-180.0, min(180.0, clon + map_pan[1]))
         coslat = math.cos(math.radians(clat)) or 1.0
@@ -3042,6 +3051,19 @@ def main():
                 elif dy < 0: edges.append((by0 + m - mcy) / dy)
                 f = min([c for c in edges if c > 0] or [1.0])
                 ex, ey = mcx + dx * f, mcy + dy * f
+                # dodge the bottom-left service tray (PROX etc.): slide the border
+                # endpoint — and, below, its distance label — clear of it so the arrow
+                # never sits on top of a tray marker. Still points the right way.
+                _tr = _tray_rect[0]
+                _rx0 = _ry0 = _rx1 = _ry1 = None
+                if _tr is not None:
+                    _ar = 18                        # arrow head + pulse-ring radius
+                    _rx0, _ry0 = _tr[0] - 6, _tr[1] - 6
+                    _rx1, _ry1 = _tr[0] + _tr[2] + 6, _tr[1] + _tr[3] + 6
+                    # hit-test padded by the arrow radius so a near-miss head still dodges,
+                    # then lift the whole arrow clear ABOVE the tray (not just to its edge).
+                    if _rx0 - _ar <= ex <= _rx1 + _ar and _ry0 - _ar <= ey <= _ry1 + _ar:
+                        ey = _ry0 - _ar
                 ang = math.degrees(math.atan2(dy, dx))
                 pr = (t * 1.5) % 1.0
                 rc = C(240, 240, 245)
@@ -3062,6 +3084,9 @@ def main():
                     back = 22 + abs(ux) * lw / 2 + abs(uy) * 7
                     lx = min(W - lw - 6, max(mapx0 + 6, ex - ux * back - lw / 2))
                     ly = min(by1 - 16, max(by0 + 4, ey - uy * back - 7))
+                    if (_rx0 is not None and lx < _rx1 and lx + lw > _rx0
+                            and ly < _ry1 and ly + 13 > _ry0):
+                        ly = max(by0 + 4, _ry0 - 15)     # lift the label above the tray too
                     text(mono, d_lbl, lx, ly, 13, rc)
                 break
 
@@ -3096,25 +3121,58 @@ def main():
                 draw_circle_sector(Vector2(mcx, mcy), 300, a - i * 3.5, a - i * 3.5 + 5, 10, C(34, 211, 219, al))
             end_blend_mode()
 
-        # player avatar — at YOUR true position. With no D-pad pan that IS the screen
-        # centre; once you pan to explore, the avatar stays put on the world and the
-        # view slides, clamped to the pane edge so "you are here" never leaves the map.
-        _pax, _pay = geo2scr(_base_lat, _base_lon)
-        pax = int(max(mapx0 + 12, min(W - 12, _pax)))
-        pay = int(max(by0 + 12, min(by1 - 12, _pay)))
-        if not field: halo(pax, pay, TEAL, ((22, 24), (14, 34)))
-        draw_ring(Vector2(pax, pay), 15, 17, 0, 360, 40, C(34, 211, 219, 150))  # ground locus
-        if player_tex is not None:
-            ph = max(42.0, min(205.0, 70.0 * zoom))        # grows as you zoom in (~+20% at CLOSE)
-            pw = ph * player_tex.width / player_tex.height
-            draw_texture_pro(player_tex, Rectangle(0, 0, player_tex.width, player_tex.height),
-                             Rectangle(pax - pw / 2, pay - ph * 0.66, pw, ph), Vector2(0, 0), 0.0,
-                             WHITE if not field else C(210, 225, 235, 255))
-        else:
-            draw_ring(Vector2(pax, pay), 22, 25, 0, 360, 48, C(220, 247, 255, 230))
-            draw_circle(pax - 7, pay - 2, 4, TEAL); draw_circle(pax + 7, pay - 2, 4, TEAL)
-            draw_rectangle(pax - 1, pay + 3, 2, 5, C(220, 247, 255, 200))
-            for dx in (-6, -2, 2, 6): draw_rectangle(pax + dx - 1, pay + 9, 2, 4, C(220, 247, 255, 200))
+        # player avatar — at YOUR true world position. With no D-pad pan that IS the
+        # screen centre; once you pan to explore, the avatar stays anchored on the
+        # world and scrolls off the pane (scissor-clipped to the map), so [HOME] / 0
+        # snap you back. Drawn whenever we have a position to show: a live fix, or the
+        # last-known median of captured points (the gorilla never vanishes mid-session).
+        if _has_pos:
+            _pax, _pay = geo2scr(_base_lat, _base_lon)
+            pax, pay = int(_pax), int(_pay)
+            _av_on = (mapx0 <= _pax <= W and by0 <= _pay <= by1)
+            begin_scissor_mode(mapx0, by0, W - mapx0, by1 - by0)
+            # avatar off the pane: a thin teal "you are here, off this way" line from
+            # the pane centre to the border, clipped to the border via ray-box, with a
+            # small open arrowhead. Constant pixel size regardless of zoom.
+            if not _av_on:
+                _dx, _dy = _pax - mcx, _pay - mcy
+                if _dx or _dy:
+                    _L, _R, _T, _B = mapx0 + 4, W - 4, by0 + 4, by1 - 4
+                    _inf = float("inf")
+                    _tx = (_R - mcx) / _dx if _dx > 0 else (_L - mcx) / _dx if _dx < 0 else _inf
+                    _ty = (_B - mcy) / _dy if _dy > 0 else (_T - mcy) / _dy if _dy < 0 else _inf
+                    _tt = min(_tx, _ty)
+                    _bx, _by = mcx + _tt * _dx, mcy + _tt * _dy
+                    _bang = math.degrees(math.atan2(_dy, _dx))
+                    _llen = math.hypot(_bx - mcx, _by - mcy) or 1.0
+                    _ux, _uy = (_bx - mcx) / _llen, (_by - mcy) / _llen
+                    # faint guide + "flowing protons" streaming toward the fix, like a
+                    # mobile-app cluster-link animation; a small arrow at the centre names
+                    # the direction of your last-known position / live fix.
+                    draw_line_ex(Vector2(mcx, mcy), Vector2(_bx, _by), 1, C(34, 211, 219, 60))
+                    for _i in range(6):
+                        _f = (t * 0.5 + _i / 6.0) % 1.0
+                        _pa = int(240 * (1.0 - abs(_f - 0.5) * 1.2))
+                        if _pa > 0:
+                            _pxp = int(mcx + _ux * _f * _llen); _pyp = int(mcy + _uy * _f * _llen)
+                            draw_circle(_pxp, _pyp, 3.0, C(130, 240, 255, min(70, _pa)))   # soft glow
+                            draw_circle(_pxp, _pyp, 1.6, C(190, 250, 255, _pa))            # bright core
+                    # small arrow at the pane centre, pointing at the fix
+                    draw_poly(Vector2(mcx + _ux * 9, mcy + _uy * 9), 3, 7, _bang, C(150, 245, 255, 240))
+            if not field: halo(pax, pay, TEAL, ((22, 24), (14, 34)))
+            draw_ring(Vector2(pax, pay), 15, 17, 0, 360, 40, C(34, 211, 219, 150))  # ground locus
+            if player_tex is not None:
+                ph = max(42.0, min(205.0, 70.0 * zoom))        # grows as you zoom in (~+20% at CLOSE)
+                pw = ph * player_tex.width / player_tex.height
+                draw_texture_pro(player_tex, Rectangle(0, 0, player_tex.width, player_tex.height),
+                                 Rectangle(pax - pw / 2, pay - ph * 0.66, pw, ph), Vector2(0, 0), 0.0,
+                                 WHITE if not field else C(210, 225, 235, 255))
+            else:
+                draw_ring(Vector2(pax, pay), 22, 25, 0, 360, 48, C(220, 247, 255, 230))
+                draw_circle(pax - 7, pay - 2, 4, TEAL); draw_circle(pax + 7, pay - 2, 4, TEAL)
+                draw_rectangle(pax - 1, pay + 3, 2, 5, C(220, 247, 255, 200))
+                for dx in (-6, -2, 2, 6): draw_rectangle(pax + dx - 1, pay + 9, 2, 4, C(220, 247, 255, 200))
+            end_scissor_mode()
 
         # ---- police lightbar (Emergency RF): left edge, between [TAB]MENU and the
         #      proximity pager. Grey while scanning; red/blue strobe on a detection. ----
@@ -3506,6 +3564,7 @@ def main():
             if bk.subghz_connected():
                 items.append(("rf", "RF", MAGENTA, None))
             if not items:
+                _tray_rect[0] = None
                 return
 
             lsz = 14                                  # label size (>= HUD sizes)
@@ -3706,6 +3765,7 @@ def main():
                 grid_w = cols_g * gcs + (cols_g - 1) * ggap
                 grid_h = rows_g * gcs + (rows_g - 1) * ggap
                 ctop = bottom - grid_h
+                _tray_rect[0] = (x0 - pad, ctop - pad, grid_w + pad * 2, grid_h + pad)
                 draw_rectangle_rounded(Rectangle(float(x0 - pad), float(ctop - pad),
                                                  float(grid_w + pad * 2),
                                                  float(grid_h + pad)), 0.16, 6,
@@ -3722,6 +3782,7 @@ def main():
                 # 1 or 2 labelled columns, each bottom-anchored, filling top->bottom
                 block_h = rows_per * rh + (rows_per - 1) * rgap
                 back_w = ncols * colw + (ncols - 1) * col_gap
+                _tray_rect[0] = (x0 - pad, bottom - block_h - pad, back_w + pad * 2, block_h + pad)
                 draw_rectangle_rounded(Rectangle(float(x0 - pad),
                                                  float(bottom - block_h - pad),
                                                  float(back_w + pad * 2),
