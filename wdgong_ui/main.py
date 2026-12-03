@@ -3390,6 +3390,19 @@ def main():
                 _hb_ly = _zby - _hb_lh - 4
                 draw_rectangle(int(_hb_lx) - 6, _hb_ly, int(_hb_lw) + 12, _hb_lh, C(5, 8, 13, 205))
                 text(mono, _hb_txt, _hb_lx, _hb_ly + 2, 16, ICE)
+        # Map engine not loaded (its Python libraries aren't installed yet — the usual
+        # case right after a [U] update that added them). The pane is otherwise just an
+        # empty grid, so point the player straight at [R] instead of leaving them lost.
+        elif _wmp_m is None and not field and bk.deps_stale():
+            _me1 = "MAP ENGINE OFF - map libraries not installed"
+            _me2 = "SYSTEM > Update Game > [R] to install them, then restart"
+            _me1w = tw(monoB, _me1, 18); _me2w = tw(mono, _me2, 15)
+            _meb = max(_me1w, _me2w) + 44
+            _mex = mcx - _meb // 2; _mey = mcy - 36
+            draw_rectangle(int(_mex), int(_mey), int(_meb), 72, C(22, 10, 10, 225))
+            draw_rectangle_lines_ex(Rectangle(int(_mex), int(_mey), int(_meb), 72), 1, WARN)
+            text(monoB, _me1, int(mcx - _me1w / 2), _mey + 15, 18, WARN)
+            text(mono, _me2, int(mcx - _me2w / 2), _mey + 44, 15, HI)
         # (the "[TAB] MENU" overlay was removed here: it duplicated the "TAB=menu"
         # hint in the header hint row below and was drawn dark-on-dark over the map.)
         # last-action readout (top-left of map, so the bottom is free for badges) —
