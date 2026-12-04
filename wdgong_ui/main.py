@@ -3074,6 +3074,19 @@ def main():
                             draw_circle(_pxp, _pyp, 1.6, C(190, 250, 255, _pa))            # bright core
                     # small arrow at the pane centre, pointing at the fix
                     draw_poly(Vector2(mcx + _ux * 9, mcy + _uy * 9), 3, 7, _bang, C(150, 245, 255, 240))
+                    # ground-truth distance from the pane centre to the fix, above the
+                    # proton line. Real great-circle metres (haversine) from the geo
+                    # coordinates, NOT the on-screen pixel length scaled by zoom.
+                    _R = 6371000.0
+                    _p1 = math.radians(_base_lat); _p2 = math.radians(clat)
+                    _dp = math.radians(clat - _base_lat); _dl = math.radians(clon - _base_lon)
+                    _ha = math.sin(_dp / 2) ** 2 + math.cos(_p1) * math.cos(_p2) * math.sin(_dl / 2) ** 2
+                    _dm = 2 * _R * math.asin(min(1.0, math.sqrt(max(0.0, _ha))))
+                    _ds = ("%.0f m" % _dm if _dm < 1000 else
+                           "%.1f km" % (_dm / 1000.0) if _dm < 100000 else
+                           "%.0f km" % (_dm / 1000.0))
+                    _dsw = tw(mono, _ds, 13)
+                    gtext(mono, _ds, int(mcx - _dsw / 2), int(mcy - 26), 13, C(150, 245, 255, 240))
             if not field: halo(pax, pay, TEAL, ((22, 24), (14, 34)))
             draw_ring(Vector2(pax, pay), 15, 17, 0, 360, 40, C(34, 211, 219, 150))  # ground locus
             if player_tex is not None:
