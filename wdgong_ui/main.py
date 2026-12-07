@@ -4627,7 +4627,7 @@ def main():
                 ry += 42
             _hint = ("[TYPE] name   [ENTER] save   [ESC] cancel" if mesh_name_edit
                      else "[UP/DOWN] row   [LEFT/RIGHT] change   [ENTER] edit/start   [ESC] back")
-            text(mono, _hint, px0 + 28, py0 + ph - 30, 14, GHOST)
+            text(mono, _hint, px0 + 28, py0 + ph - 32, 15, TEAL)
 
         if mc_region_screen:
             regs = bk.mc_regions()
@@ -4646,7 +4646,7 @@ def main():
                     draw_rectangle(px0 + 24, ry - 4, pw - 48, 30, C(178, 59, 214, 44)); draw_rectangle(px0 + 24, ry - 4, 3, 30, PURPLE)
                 text(monoB, lab[:34], px0 + 36, ry, 18, HI if on else TXT)
                 text(mono, "%.3f MHz" % (freq / 1e6) if freq else "", px0 + pw - 170, ry, 15, DIM)
-            text(mono, "[UP/DOWN] select    [ENTER] set & retune    [ESC] cancel", px0 + 28, py0 + int(ph) - 30, 15, GHOST)
+            text(mono, "[UP/DOWN] select    [ENTER] set & retune    [ESC] cancel", px0 + 28, py0 + int(ph) - 30, 15, TEAL)
 
         # CAPTURED DATA viewer — two tabs: Evil Twin / portal creds + WPA-sec cracks
         if maps_screen:
