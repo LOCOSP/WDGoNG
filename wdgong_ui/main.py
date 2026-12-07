@@ -6255,9 +6255,10 @@ def main():
             text(mono, "[UP/DOWN] move   [ENTER] launch   [ESC] back",
                  px0 + 28, py0 + ph - 28, 14, GHOST)
 
-        # MeshCore radio toast (incoming mesh message)
+        # MeshCore radio toast (incoming mesh message) — not while the chat window is
+        # open (you already see the message in the thread, the toast would be redundant)
         _toast = bk.mc_bubble_active()
-        if _toast:
+        if _toast and not msg_screen:
             tw0 = int(min(560, tw(mono, _toast, 18) + 120)); tx0 = (W - tw0) // 2; ty0 = by0 + 20
             draw_rectangle(tx0, ty0, tw0, 56, C(10, 16, 24, 245))
             draw_rectangle_lines_ex(Rectangle(tx0, ty0, tw0, 56), 2, PURPLE)
