@@ -1627,10 +1627,10 @@ def main():
         "_watch":         lambda: bk.watch_connected(),
         "_prox_toggle":   lambda: bk.prox_on(),
         "_mute_toggle":   lambda: bk.is_muted(),
-        "_gps_toggle":    lambda: bk.gps_on,
-        "_lora_toggle":   lambda: bk.lora_rail(),
-        "_sdr_toggle":    lambda: bk.sdr_enabled(),
-        "_usb_toggle":    lambda: bk.usb_rail(),
+        "_gps_toggle":    lambda: bk.rail_live("gps"),
+        "_lora_toggle":   lambda: bk.rail_live("lora"),
+        "_sdr_toggle":    lambda: bk.rail_live("sdr"),
+        "_usb_toggle":    lambda: bk.rail_live("usb"),
         "_multicard_mon": lambda: bk.monitor_active(),
     }
 

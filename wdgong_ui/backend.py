@@ -7382,12 +7382,51 @@ class Backend:
         m = self._mgrs.get("sdr"); return str(getattr(m, "mode", "")) if m else ""
 
     def aio_present(self) -> bool:
-        """An AIO board is installed (module power can be switched and read back)."""
-        try:
-            aio = self._mgr("aio")
-            return bool(aio and aio.is_installed())
-        except Exception:
+        """An AIO board is installed (module power can be switched and read back).
+        Cached: the hardware does not appear/disappear at runtime, so this is safe
+        to call from the render thread (the menu badges use it every frame)."""
+        v = getattr(self, "_aio_present_cache", None)
+        if v is None:
+            try:
+                aio = self._mgr("aio")
+                v = bool(aio and aio.is_installed())
+            except Exception:
+                v = False
+            self._aio_present_cache = v
+        return v
+
+    def rail_live(self, feat: str) -> bool:
+        """Live AIO rail state for a module's ON badge (gps/lora/sdr/usb).
+
+        With an AIO board this reflects the REAL GPIO rail — so the menu badges
+        match the external AIO v2 app and 'which modules are powered' is read from
+        the hardware, not from the game's own module/port state. Cached and
+        refreshed in a background thread at most every ~2 s, so a frame never does
+        a pinctrl subprocess read. Without an AIO board it falls back to the best
+        in-game signal."""
+        if not self.aio_present():
+            if feat == "gps":  return bool(self.gps_on)
+            if feat == "lora": return bool(self.lora_on() or self.mt_running())
+            if feat == "sdr":  return bool(getattr(self, "_sdr_rail", False))
+            if feat == "usb":  return bool(getattr(self, "_usb_rail", False))
             return False
+        now = time.time()
+        if (now - getattr(self, "_rail_live_ts", 0.0) > 2.0
+                and not getattr(self, "_rail_live_reading", False)):
+            self._rail_live_reading = True
+            self._rail_live_ts = now
+            def read():
+                try:
+                    aio = self._mgr("aio")
+                    st = (aio.get_status() or {}) if aio else {}
+                    self._rail_live = {k: (st.get(k) is True)
+                                       for k in ("gps", "lora", "sdr", "usb")}
+                except Exception:
+                    pass
+                finally:
+                    self._rail_live_reading = False
+            threading.Thread(target=read, daemon=True, name="rail-live").start()
+        return bool(getattr(self, "_rail_live", {}).get(feat, False))
 
     def dragon_running(self) -> bool:
         m = self._mgrs.get("dragon"); return bool(m and getattr(m, "running", False))
