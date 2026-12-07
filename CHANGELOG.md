@@ -12,6 +12,42 @@ minor versions.
 
 ---
 
+## [0.13.2] — 2026-12-07
+
+### Added
+
+- Map navigation: when you pan away from your GPS fix, the map now shows the ground-truth distance to the fix above the proton line.
+- Map screen: a prompt to press **[R]** on the main map when the map engine is unloaded.
+
+### Changed
+
+- Device status badges (**GPS / LoRa / SDR / USB**) now read the **live AIO rail state**, so they match what the AIO v2 app shows instead of only the in-game signal. Without an AIO board the badges fall back to the in-game state as before; the USB rail stays forced on so the ESP32 is present.
+- Mesh chat: the bottom hint is larger (15 px) and cyan, so it is readable.
+
+### Removed
+
+- The dead raster basemap (39 MB) left over after the switch to WMP vector maps.
+
+---
+
+## [0.13.1] — 2026-12-03
+
+- Map navigation polish.
+
+---
+
+## [0.13.0] — 2026-12-03
+
+- Offline vector maps (WMP) with an in-game downloader.
+
+---
+
+## [0.12.14] — 2026-12-02
+
+- **[R]** key to reinstall Python dependencies, ahead of the offline-maps release.
+
+---
+
 ## [0.12.13] — 2026-12-02
 
 Multi-Card Monitor: a live access-point counter on every card, and a screen that is easier to read.
