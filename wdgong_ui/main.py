@@ -4579,7 +4579,7 @@ def main():
         if mesh_screen:
             _mt = (mesh_pick == "meshtastic")
             draw_rectangle(0, 0, W, H, C(3, 5, 9, 215))
-            pw, ph = 720, 400; px0 = (W - pw) // 2; py0 = (H - ph) // 2
+            pw, ph = 880, 420; px0 = (W - pw) // 2; py0 = (H - ph) // 2
             _acc = C(45, 220, 130) if _mt else PURPLE
             cyber_panel(px0, py0, pw, ph, _acc)
             gtext(dispB, "MESH MESSAGING", px0 + 28, py0 + 20, 26, HI, 1)
