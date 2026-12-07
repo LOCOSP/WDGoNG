@@ -2582,16 +2582,21 @@ def main():
             else:
                 _lc["med"] = None
         valid = _lc["valid"]
-        # center on the live GPS fix, else the median of captured points (robust)
+        # center on the live GPS fix; if the fix is momentarily lost, hold the LAST-KNOWN
+        # position (persisted across drops/restarts) so the avatar stays where you were,
+        # instead of snapping to the loot-median (the street with the most captures).
         _has_fix = bool(bk.state and bk.state.gps_fix_valid)
+        _last = bk.last_fix()
         if _has_fix:
             clat, clon = bk.state.gps_latitude, bk.state.gps_longitude
+        elif _last:
+            clat, clon = _last
         elif _lc["med"]:
             clat, clon = _lc["med"]
         else:
             clat = clon = 0.0
         _base_lat, _base_lon = clat, clon                 # your true position (avatar marker)
-        _has_pos = _has_fix or (_lc["med"] is not None)   # SOME position to show (live fix or last-known median)
+        _has_pos = _has_fix or (_last is not None) or (_lc["med"] is not None)   # SOME position to show
         clat = max(-85.0, min(85.0, clat + map_pan[0]))   # D-pad pan shifts the VIEW center
         clon = max(-180.0, min(180.0, clon + map_pan[1]))
         coslat = math.cos(math.radians(clat)) or 1.0

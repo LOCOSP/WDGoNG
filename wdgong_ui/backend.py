@@ -18,6 +18,7 @@ import collections
 import csv
 import datetime
 import json
+import math
 import os
 import re
 import sys
@@ -274,6 +275,13 @@ class Backend:
         self._wigle_lock = threading.Lock()      # one WiGLE upload at a time (manual + cluster auto)
         self._gps_fix_mono = 0.0                 # monotonic time of last valid GPS fix (staleness)
         self._GPS_STALE_SECS = 8.0               # invalidate a fix with no fresh NMEA for this long
+        # Last KNOWN-GOOD GPS position (lat, lon) — kept across fix drops and restarts so the
+        # avatar stays where you actually were, instead of jumping to the loot-median (e.g. the
+        # street where most captures happened). Loaded from disk at start, refreshed on each fix.
+        self._last_fix = None                    # (lat, lon) of the most recent valid fix, or None
+        self._last_fix_saved = (0.0, 0.0)        # last position written to disk (dedup)
+        self._last_fix_save_t = 0.0              # monotonic time of last disk write (throttle)
+        self._load_last_fix()
         self._cluster_rec_marks = []    # (t, total) ring for fleet rec/min rate calc
         self._cluster_wifi_seen = set() # unique WiFi BSSIDs seen by the fleet this run
         self._cluster_ble_seen = set()  # unique BLE MACs seen by the fleet this run
@@ -1116,6 +1124,7 @@ class Backend:
                     # tagged 0,0 even after GPS locked. Push each new fix through.
                     if f.valid:
                         self._gps_fix_mono = now_m    # last time we confirmed a position
+                        self._remember_fix(f.latitude, f.longitude)   # keep last-known across drops
                         sdr = self._mgrs.get("sdr")
                         if sdr is not None:
                             try:
@@ -4916,6 +4925,58 @@ class Backend:
         if time.time() - getattr(self, "_last_mc_advert", 0.0) < 600:
             return
         self.mc_advert(quiet=True)
+
+    def _last_fix_path(self) -> str:
+        """Where the last-known GPS position is cached (alongside other user data in loot/)."""
+        return os.path.join(self._app_dir, "loot", "last_fix.json")
+
+    def _load_last_fix(self) -> None:
+        """Restore the last-known position from disk so a restart puts the avatar where you
+        really were, not on the loot-median. Silent/best-effort."""
+        try:
+            with open(self._last_fix_path(), "r", encoding="utf-8") as f:
+                d = json.load(f)
+            lat = float(d.get("lat")); lon = float(d.get("lon"))
+            if math.isfinite(lat) and math.isfinite(lon) and (abs(lat) > 1e-6 or abs(lon) > 1e-6) \
+                    and -90 <= lat <= 90 and -180 <= lon <= 180:
+                self._last_fix = (lat, lon)
+                self._last_fix_saved = (lat, lon)
+        except Exception:
+            pass
+
+    def _remember_fix(self, lat: float, lon: float) -> None:
+        """Record a fresh valid fix as the last-known position; persist it (throttled, and only
+        when it has moved enough) so it survives a fix drop or a restart."""
+        try:
+            lat = float(lat); lon = float(lon)
+        except Exception:
+            return
+        if not (math.isfinite(lat) and math.isfinite(lon)):
+            return
+        if abs(lat) < 1e-6 and abs(lon) < 1e-6:
+            return
+        self._last_fix = (lat, lon)
+        now = time.monotonic()
+        plat, plon = self._last_fix_saved
+        moved = abs(lat - plat) > 1e-4 or abs(lon - plon) > 1e-4   # ~>10 m
+        if not (moved and now - self._last_fix_save_t > 20.0):
+            return
+        self._last_fix_save_t = now
+        self._last_fix_saved = (lat, lon)
+        try:
+            path = self._last_fix_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"lat": round(lat, 6), "lon": round(lon, 6), "ts": int(time.time())}, f)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def last_fix(self):
+        """(lat, lon) of the most recent valid GPS fix this run or restored from disk, else None.
+        The map uses it to hold the avatar in place while the fix is momentarily lost."""
+        return self._last_fix
 
     def _user_home(self) -> str:
         """The login user's home — deterministic even under sudo (where HOME may be
