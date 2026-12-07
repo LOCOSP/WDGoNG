@@ -6182,7 +6182,7 @@ def main():
                 hint2 = "[TAB] nodes   [ENTER] send   [ESC] close"
             else:
                 hint2 = "[ENTER] send   [UP/DOWN] scroll   [ESC] close"
-            text(mono, hint2, W - 20 - tw(mono, hint2, 13), iby + 32, 13, GHOST)
+            text(mono, hint2, W - 20 - tw(mono, hint2, 15), iby + 32, 15, TEAL)
             # nodes side panel ([TAB]) — active stack's nodes (MeshCore or Meshtastic)
             if msg_screen in ("meshcore", "mesh") and mc_contacts_panel:
                 _mtk = (msg_screen == "mesh" and bk.mesh_stack() == "meshtastic")
