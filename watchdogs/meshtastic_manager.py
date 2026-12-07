@@ -431,8 +431,33 @@ class MeshtasticManager:
                 text = text.decode("utf-8", "replace")
             if not text:
                 return
-            frm = str((packet or {}).get("fromId") or (packet or {}).get("from") or "?")
-            name = self._nodes.get(frm, {}).get("name") or frm
+            frm_num = (packet or {}).get("from")
+            frm_id = (packet or {}).get("fromId")
+            key_id = str(frm_num) if frm_num is not None else str(frm_id or "?")
+            name = (self._nodes.get(key_id, {}).get("name")
+                    or frm_id
+                    or ("!%08x" % frm_num if isinstance(frm_num, int) else key_id))
+            # Track the sender as a node even before its NodeInfo arrives, keyed by
+            # node NUMBER (stable; fromId can be None on the first packet) so the peer
+            # we are chatting with shows in the node list at once and dedups with the
+            # nodesByNum scan.
+            if key_id != "?":
+                rxsnr = (packet or {}).get("rxSnr")
+                rxrssi = (packet or {}).get("rxRssi")
+                with self._lock:
+                    nd = self._nodes.get(key_id)
+                    if nd is None:
+                        self._nodes[key_id] = {
+                            "id": key_id, "name": name, "lat": 0.0, "lon": 0.0,
+                            "snr": float(rxsnr or 0.0), "rssi": float(rxrssi or 0.0),
+                            "ts": time.time(),
+                        }
+                    else:
+                        nd["ts"] = time.time()
+                        if rxsnr is not None:
+                            nd["snr"] = float(rxsnr)
+                        if rxrssi is not None:
+                            nd["rssi"] = float(rxrssi)
             self.messages.append((name, text, time.time()))
             self.messages = self.messages[-300:]   # cap: appended from two threads, never trimmed
             if self._on_message:
@@ -462,40 +487,62 @@ class MeshtasticManager:
         if not self._iface:
             return
         try:
-            nodes = self._iface.nodes or {}
+            # Prefer nodesByNum (keyed by node number): it is populated by ANY
+            # received packet (text / telemetry / position) BEFORE NodeInfo arrives,
+            # unlike iface.nodes (keyed by !userid, only after NodeInfo). This catches
+            # peers we are already talking to and positions seen before NodeInfo.
+            nodes = getattr(self._iface, "nodesByNum", None) or self._iface.nodes or {}
         except Exception:
             return
-        for nid, n in list(nodes.items()):
+        for nkey, n in list(nodes.items()):
             try:
-                if self.my_num is not None and n.get("num") == self.my_num:
+                if not isinstance(n, dict):
+                    continue
+                num = n.get("num", nkey)
+                if self.my_num is not None and num == self.my_num:
                     continue                     # skip self
+                key_id = str(num)
                 u = n.get("user", {}) or {}
                 pos = n.get("position", {}) or {}
                 lat = pos.get("latitude")
                 lon = pos.get("longitude")
-                rec = {
-                    "id": str(nid),
-                    "name": u.get("longName") or u.get("shortName") or str(nid),
-                    "lat": float(lat) if lat is not None else 0.0,
-                    "lon": float(lon) if lon is not None else 0.0,
-                    "snr": n.get("snr") or 0.0,
-                    "rssi": n.get("rssi") or 0.0,
-                    "ts": time.time(),
-                }
+                lat_f = float(lat) if lat is not None else 0.0
+                lon_f = float(lon) if lon is not None else 0.0
+                name = (u.get("longName") or u.get("shortName")
+                        or ("!%08x" % num if isinstance(num, int) else key_id))
+                emit = None
                 with self._lock:
-                    self._nodes[str(nid)] = rec
-                # emit each node once (for loot), and again if it gains a GPS fix
-                key = str(nid) + ("+gps" if (rec["lat"] or rec["lon"]) else "")
-                if key not in self._emitted_nodes:
-                    self._emitted_nodes.add(key)
-                    if self._on_node:
-                        self._on_node(rec)
+                    rec = self._nodes.get(key_id) or {"id": key_id}
+                    rec["name"] = name
+                    if lat_f or lon_f:               # keep last known position otherwise
+                        rec["lat"] = lat_f
+                        rec["lon"] = lon_f
+                    else:
+                        rec.setdefault("lat", 0.0)
+                        rec.setdefault("lon", 0.0)
+                    if n.get("snr") is not None:
+                        rec["snr"] = n.get("snr") or 0.0
+                    else:
+                        rec.setdefault("snr", 0.0)
+                    if n.get("rssi") is not None:
+                        rec["rssi"] = n.get("rssi") or 0.0
+                    else:
+                        rec.setdefault("rssi", 0.0)
+                    rec["ts"] = time.time()
+                    self._nodes[key_id] = rec
+                    # emit once for loot, and again when it first gains a position
+                    k = key_id + ("+gps" if (rec.get("lat") or rec.get("lon")) else "")
+                    if k not in self._emitted_nodes:
+                        self._emitted_nodes.add(k)
+                        emit = dict(rec)
+                if emit is not None and self._on_node:   # callback OUTSIDE the lock
+                    self._on_node(emit)
             except Exception as exc:
-                log.debug("scan node %s: %s", nid, exc)
+                log.debug("scan node %s: %s", nkey, exc)
 
     def nodes(self) -> list:
         with self._lock:
-            return list(self._nodes.values())
+            return [dict(v) for v in self._nodes.values()]   # copies: UI never sees live records
 
     # ------------------------------------------------------------------
     @property

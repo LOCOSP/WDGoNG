@@ -6187,7 +6187,9 @@ def main():
             if msg_screen in ("meshcore", "mesh") and mc_contacts_panel:
                 _mtk = (msg_screen == "mesh" and bk.mesh_stack() == "meshtastic")
                 if _mtk:
-                    contacts = [{"name": n.get("name", "?"), "type": 0} for n in bk.mt_nodes()]
+                    contacts = [{"name": n.get("name", "?"), "type": 0,
+                                 "rssi": n.get("rssi", 0), "snr": n.get("snr", 0)}
+                                for n in bk.mt_contacts()]
                     _pcol = C(45, 220, 130); _ptitle = "MESHTASTIC NODES"
                 else:
                     contacts = bk.mc_contacts(); _pcol = PURPLE; _ptitle = "CONTACTS"

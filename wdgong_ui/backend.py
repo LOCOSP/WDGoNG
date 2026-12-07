@@ -4346,6 +4346,13 @@ class Backend:
         """Meshtastic nodes with a GPS position (for map icons)."""
         return _snapshot(getattr(self, "_mt_nodes", {}))
 
+    def mt_contacts(self) -> list:
+        """Every Meshtastic node the radio knows (for the chat node panel) —
+        with OR without a GPS position, unlike mt_nodes() which is GPS-only for
+        map icons. Mirrors how MeshCore fills its CONTACTS panel."""
+        m = self._mgrs.get("meshtastic")
+        return _snapshot(m.nodes()) if m else []
+
     def mt_available(self) -> bool:
         try:
             from watchdogs.meshtastic_manager import MeshtasticManager
