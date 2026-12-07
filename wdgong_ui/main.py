@@ -2430,6 +2430,13 @@ def main():
                 else:
                     bk.start_mesh(_other)              # arbiter releases SPI + restarts
                     mc_contacts_panel = False; msg_scroll = 0
+            if (msg_screen in ("meshcore", "mesh")
+                    and (is_key_down(KEY_LEFT_CONTROL) or is_key_down(KEY_RIGHT_CONTROL))
+                    and bk.mesh_stack() == "meshcore"):
+                if is_key_pressed(KEY_A):
+                    bk.mc_advert()                       # Ctrl+A: announce our node now
+                elif is_key_pressed(KEY_O):
+                    bk.mc_toggle_auto_advert()           # Ctrl+O: toggle auto-advert
             if is_key_pressed(KEY_ENTER) and msg_buf.strip():
                 if msg_screen == "mesh":
                     (bk.mt_send if bk.mesh_stack() == "meshtastic"
@@ -6176,10 +6183,13 @@ def main():
             text(monoB, prompt, 24, iby + 15, 20, tcolr)
             text(mono, cur, _ix, iby + 15, 20, HI)
             text(mono, cc, W - 20 - _ccw, iby + 6, 14, DIM)
+            _mc_live = (msg_screen == "meshcore"
+                        or (msg_screen == "mesh" and bk.mesh_stack() == "meshcore"))
+            _adv = ("   [^A] advert  [^O] auto:%s" % ("ON" if bk.mc_auto_advert() else "OFF")) if _mc_live else ""
             if msg_screen == "mesh":
-                hint2 = "[TAB] nodes   [<>] band   [^T] stack   [ENTER] send   [ESC] close"
+                hint2 = "[TAB] nodes   [<>] band   [^T] stack%s   [ENTER] send   [ESC] close" % _adv
             elif msg_screen == "meshcore":
-                hint2 = "[TAB] nodes   [ENTER] send   [ESC] close"
+                hint2 = "[TAB] nodes%s   [ENTER] send   [ESC] close" % _adv
             else:
                 hint2 = "[ENTER] send   [UP/DOWN] scroll   [ESC] close"
             text(mono, hint2, W - 20 - tw(mono, hint2, 15), iby + 32, 15, TEAL)

@@ -353,7 +353,9 @@ class Backend:
         # backend path overlays persisted settings via _load_mesh_settings().
         self._mesh = {"stack": "", "mc_region": "eu_uk_default",
                       "mt_region": "EU_868", "mt_preset": "LONG_FAST", "mt_name": "",
-                      "last_stack": "", "cfg_mc": False, "cfg_mt": False}
+                      "last_stack": "", "cfg_mc": False, "cfg_mt": False,
+                      "mc_auto_advert": False}
+        self._last_mc_advert = 0.0       # ts of the last MeshCore advert we sent
         self.state = None
         self.serial = None
         self.gps = None
@@ -1011,6 +1013,7 @@ class Backend:
         if getattr(self, "_radio_boot_pending", False):
             self._radio_boot()                 # recovery threads could not start yet: retry
         self._adsb_rx_log()
+        self._mc_auto_advert_pump()            # periodic MeshCore self-advert (if enabled)
         if self.serial and self.serial.is_open:
             try:
                 for line in self.serial.read_available():
@@ -4710,7 +4713,8 @@ class Backend:
     def _load_mesh_settings(self) -> None:
         self._mesh = {"stack": "", "mc_region": "eu_uk_default",
                       "mt_region": "EU_868", "mt_preset": "LONG_FAST", "mt_name": "",
-                      "last_stack": "", "cfg_mc": False, "cfg_mt": False}
+                      "last_stack": "", "cfg_mc": False, "cfg_mt": False,
+                      "mc_auto_advert": False}
         try:
             p = self._mesh_path()
             if p.is_file():
@@ -4863,6 +4867,55 @@ class Backend:
                 self._term(f"[MC] send: {exc}", "warn")
         else:
             self._term("[MC] enable LoRa first (SYSTEM > LoRa)", "warn")
+
+    def mc_advert(self, quiet: bool = False) -> bool:
+        """Broadcast a MeshCore advert so peers add us to their contacts/map. Carries
+        our node name + current GPS position (the manager rounds the position for
+        privacy). Needs the LoRa radio up in MeshCore mode. Returns True if sent."""
+        lora = self._mgrs.get("lora")
+        if (lora is None or not getattr(lora, "running", False)
+                or getattr(lora, "mode", "") != "meshcore"):
+            if not quiet:
+                self._term("[MC] enable LoRa (MeshCore) first (SYSTEM > LoRa)", "warn")
+            return False
+        lat = float(getattr(self.state, "gps_latitude", 0.0) or 0.0) if self.gps_on else 0.0
+        lon = float(getattr(self.state, "gps_longitude", 0.0) or 0.0) if self.gps_on else 0.0
+        try:
+            lora.send_meshcore_advert(self.mc_node_name(), lat, lon)
+            self._last_mc_advert = time.time()
+            if not quiet:
+                self._term("[MC] advert sent to mesh", "ok")
+            return True
+        except Exception as exc:
+            self._term(f"[MC] advert: {exc}", "warn")
+            return False
+
+    def mc_auto_advert(self) -> bool:
+        """Whether periodic MeshCore self-advert is enabled (persisted, default off)."""
+        return bool(self._mesh.get("mc_auto_advert"))
+
+    def mc_toggle_auto_advert(self) -> bool:
+        """Flip the auto-advert setting, persist it, and advert once right away when
+        turning it on (if MeshCore is up). Returns the new state."""
+        new = not self._mesh.get("mc_auto_advert")
+        self._mesh["mc_auto_advert"] = new
+        self._save_mesh_settings()
+        self._term("[MC] auto-advert %s" % ("ON" if new else "OFF"),
+                   "ok" if new else "warn")
+        if new:
+            self.mc_advert(quiet=True)
+        return new
+
+    def _mc_auto_advert_pump(self) -> None:
+        """Called each frame: re-advert on an interval while auto-advert is on and
+        MeshCore is the live stack, so peers keep seeing us."""
+        if not self._mesh.get("mc_auto_advert"):
+            return
+        if self.mesh_stack() != "meshcore":
+            return
+        if time.time() - getattr(self, "_last_mc_advert", 0.0) < 600:
+            return
+        self.mc_advert(quiet=True)
 
     def _user_home(self) -> str:
         """The login user's home — deterministic even under sudo (where HOME may be
