@@ -12,6 +12,24 @@ minor versions.
 
 ---
 
+## [0.13.3] — 2026-12-07
+
+### Fixed
+
+- **Map: the avatar no longer jumps to the "wrong" street when the GPS fix drops.** The map now remembers your last known position (persisted across fix drops and restarts) and holds the avatar there, instead of snapping to the median of your captured points — the street where most of your loot was collected.
+- **Mesh chat: Meshtastic nodes now appear in the chat node list** (and on the map when they report a position). The node scan reads `nodesByNum`, so a peer you are already messaging — or a node heard via telemetry/position before its NodeInfo — shows up instead of "Nodes (0)".
+- The incoming mesh-message toast is suppressed while the chat window is open (you already see the message in the thread).
+
+### Added
+
+- **MeshCore self-advert** so nearby peers discover your node: **Ctrl+A** announces now, **Ctrl+O** toggles periodic auto-advert (default **off**). A position is only put on the air when your GPS fix is current, and it is rounded for privacy.
+
+### Changed
+
+- Key hints in the LoRa stack picker and the MeshCore region window are now cyan and larger, matching the mesh chat; the picker window was widened so the hint fits inside the modal.
+
+---
+
 ## [0.13.2] — 2026-12-07
 
 ### Added
