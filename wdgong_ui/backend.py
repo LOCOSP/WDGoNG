@@ -4887,8 +4887,12 @@ class Backend:
             if not quiet:
                 self._term("[MC] enable LoRa (MeshCore) first (SYSTEM > LoRa)", "warn")
             return False
-        lat = float(getattr(self.state, "gps_latitude", 0.0) or 0.0) if self.gps_on else 0.0
-        lon = float(getattr(self.state, "gps_longitude", 0.0) or 0.0) if self.gps_on else 0.0
+        # Only put a position on the air when the fix is CURRENT. gps_latitude lingers in
+        # state after a fix is lost, so gating on gps_on alone would re-broadcast a stale
+        # (possibly home) location as if it were live. No valid fix -> advert with 0,0.
+        _fresh = bool(self.gps_on and self.state and getattr(self.state, "gps_fix_valid", False))
+        lat = float(getattr(self.state, "gps_latitude", 0.0) or 0.0) if _fresh else 0.0
+        lon = float(getattr(self.state, "gps_longitude", 0.0) or 0.0) if _fresh else 0.0
         try:
             lora.send_meshcore_advert(self.mc_node_name(), lat, lon)
             self._last_mc_advert = time.time()
@@ -4965,11 +4969,25 @@ class Backend:
         self._last_fix_saved = (lat, lon)
         try:
             path = self._last_fix_path()
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"lat": round(lat, 6), "lon": round(lon, 6), "ts": int(time.time())}, f)
-            os.replace(tmp, path)
+            d = os.path.dirname(path)
+            os.makedirs(d, exist_ok=True)
+            # mkstemp in the target dir (unique name, O_EXCL, 0600) then atomic rename —
+            # no fixed ".tmp" to collide between two game instances or be pre-seeded as a
+            # symlink by another local user.
+            import tempfile
+            fd, tmp = tempfile.mkstemp(prefix=".last_fix.", suffix=".tmp", dir=d)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump({"lat": round(lat, 6), "lon": round(lon, 6),
+                               "ts": int(time.time())}, f)
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except Exception:
+                    pass
+                raise
         except Exception:
             pass
 

@@ -434,18 +434,18 @@ class MeshtasticManager:
             frm_num = (packet or {}).get("from")
             frm_id = (packet or {}).get("fromId")
             key_id = str(frm_num) if frm_num is not None else str(frm_id or "?")
-            name = (self._nodes.get(key_id, {}).get("name")
-                    or frm_id
-                    or ("!%08x" % frm_num if isinstance(frm_num, int) else key_id))
+            _fallback = (frm_id or ("!%08x" % frm_num if isinstance(frm_num, int) else key_id))
             # Track the sender as a node even before its NodeInfo arrives, keyed by
             # node NUMBER (stable; fromId can be None on the first packet) so the peer
             # we are chatting with shows in the node list at once and dedups with the
-            # nodesByNum scan.
-            if key_id != "?":
-                rxsnr = (packet or {}).get("rxSnr")
-                rxrssi = (packet or {}).get("rxRssi")
-                with self._lock:
-                    nd = self._nodes.get(key_id)
+            # nodesByNum scan. Resolve the display name UNDER the lock so a concurrent
+            # scan can't mutate _nodes between the read and the update.
+            rxsnr = (packet or {}).get("rxSnr")
+            rxrssi = (packet or {}).get("rxRssi")
+            with self._lock:
+                nd = self._nodes.get(key_id) if key_id != "?" else None
+                name = (nd.get("name") if nd else None) or _fallback
+                if key_id != "?":
                     if nd is None:
                         self._nodes[key_id] = {
                             "id": key_id, "name": name, "lat": 0.0, "lon": 0.0,
