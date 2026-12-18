@@ -718,6 +718,7 @@ def main():
     cl_cache_key = None      # (zoom, center) the clusters were built for
     cl_cache_t = 0.0
     _cl_idx = {"n": 0, "levels": None, "lvl": 0}   # incremental geo cluster index (LOD grids)
+    _cl_view = {"tiles": False}   # AUTO render mode: translucent tiles (dense) vs balloons (sparse)
     markers_on = load_ui_prefs().get("markers_on", True)   # [M] loot-balloon layer AUTO/OFF
     if not isinstance(markers_on, bool):
         markers_on = True
@@ -2839,13 +2840,24 @@ def main():
         else:
             hack_prog = 0.0
 
-        # ---- draw clusters (circle + count, color by type) ----
-        # Halo pass first: ALL cluster glows share ONE additive batch. In raylib each
-        # blend-mode switch flushes the render batch, so the old per-cluster halo()
-        # was hundreds of GPU flushes/frame at close zoom (clusters split to points).
-        # Halos are soft glows UNDER the markers, so drawing every halo before the
-        # bodies below is visually identical.
-        if not field and clusters:
+        # ---- draw clusters (AUTO: translucent tiles when dense, balloons when sparse) ----
+        # AUTO mode by on-screen density: lots of visible clusters on a small keyboard
+        # screen turn the balloon field into noise, so we aggregate into translucent
+        # grid tiles instead. Hysteresis (two thresholds) keeps the mode from flickering
+        # when the visible count hovers near the switch point.
+        CL_TILES_ON = 60        # enter tile mode above this many visible clusters
+        CL_TILES_OFF = 42       # leave tile mode below this (~0.7 * ON)
+        _ncl = len(clusters)
+        if _cl_view["tiles"]:
+            if _ncl < CL_TILES_OFF:
+                _cl_view["tiles"] = False
+        elif _ncl > CL_TILES_ON:
+            _cl_view["tiles"] = True
+        _tiles = _cl_view["tiles"] and bool(clusters) and not field
+        # Halo pass: balloon mode only. ALL glows share ONE additive batch (each raylib
+        # blend-mode switch flushes the render batch). Tiles need no glow, so in tile
+        # mode we skip the additive pass entirely -> fewer flushes, not more.
+        if not field and clusters and not _tiles:
             begin_blend_mode(BLEND_ADDITIVE)
             for cc in clusters:
                 _hb_cx = int(cc["x"]); _hb_cy = int(cc["y"]); _hb_cc = cc["color"]
@@ -2855,26 +2867,76 @@ def main():
                     _hb_cr = cc["radius"]
                     halo(_hb_cx, _hb_cy, _hb_cc, ((_hb_cr + 10, 20), (_hb_cr + 4, 28)), batched=True)
             end_blend_mode()
-        for idx, cc in enumerate(clusters):
-            x, y = int(cc["x"]), int(cc["y"]); c = cc["color"]; cl_on = (idx == cluster_sel)
-            rr = cc["radius"] if cc["count"] > 1 else 5
-            if cc["count"] == 1:
-                draw_circle(x, y, 3, c)
-            else:
-                r = cc["radius"]
-                draw_circle(x, y, r, C(c.r, c.g, c.b, 210))
-                draw_circle_lines(x, y, r, c)
+        if _tiles:
+            # DENSE: translucent aggregate tiles. Draw order groups like work so the GPU
+            # batch is never broken: all fills, then all dots, then all borders, then all
+            # counts, then the single selection highlight. The alpha fill uses a baked
+            # alpha colour on the standard blend mode, so NO begin/end_blend_mode here.
+            _tside = int(CL_TPX)                 # tile side ~ the geo cell spacing (40px)
+            _tin = 3                             # inset -> visible gaps between tiles
+            _thalf = _tside / 2.0
+            _tw2 = _tside - 2 * _tin
+            # PASS 1: fills (~20% alpha in the cluster's type colour)
+            for cc in clusters:
+                if cc["count"] == 1:
+                    continue
+                c = cc["color"]
+                _tx = int(cc["x"] - _thalf + _tin); _ty = int(cc["y"] - _thalf + _tin)
+                draw_rectangle(_tx, _ty, _tw2, _tw2, C(c.r, c.g, c.b, 52))
+            # single APs stay small dots even in dense mode (no tile needed)
+            for cc in clusters:
+                if cc["count"] == 1:
+                    draw_circle(int(cc["x"]), int(cc["y"]), 3, cc["color"])
+            # PASS 2: borders (~2px full-opacity outline, readable over the dark map)
+            for cc in clusters:
+                if cc["count"] == 1:
+                    continue
+                c = cc["color"]
+                _tx = int(cc["x"] - _thalf + _tin); _ty = int(cc["y"] - _thalf + _tin)
+                draw_rectangle_lines_ex(Rectangle(_tx, _ty, _tw2, _tw2), 2, c)
+            # PASS 3: counts (dark shadow +1px, then bright glyph -> legible on alpha fill)
+            for cc in clusters:
+                if cc["count"] == 1:
+                    continue
                 lbl = str(cc["count"])
-                text(monoB, lbl, x - tw(monoB, lbl, 15) / 2, y - 9, 15, VOID)
-                pp = (t * 1.6 + idx * 0.4) % 2.0             # breathing pulse
-                if pp < 0.7:
-                    draw_circle_lines(x, y, int(r + 2 + pp * 10), C(c.r, c.g, c.b, int(120 * (1 - pp / 0.7))))
-            if cl_on:
-                draw_circle_lines(x, y, rr + 5, HI)
+                _lx = cc["x"] - tw(monoB, lbl, 15) / 2; _ly = cc["y"] - 9
+                text(monoB, lbl, _lx + 1, _ly + 1, 15, VOID)   # shadow
+                text(monoB, lbl, _lx, _ly, 15, HI)             # bright number
+            # PASS 4: selection = a pulsing octagon frame around the cell (ctOS style)
+            if 0 <= cluster_sel < len(clusters):
+                _sc = clusters[cluster_sel]
+                _spulse = (t * 2.0) % 1.0                       # 0..1 breathing
+                _orad = _thalf * 1.25 + 2 + _spulse * 3
+                draw_poly_lines_ex(Vector2(int(_sc["x"]), int(_sc["y"])), 8, _orad, 22.5, 2, HI)
                 if int(t * 3) % 2 == 0:
-                    draw_circle_lines(x, y, rr + 8, ICE)
-            if idx == hack_tgt and hack_prog > 0:
-                draw_ring(Vector2(x, y), rr + 4, rr + 7, -90, -90 + 360 * hack_prog, 24, DANGER)
+                    draw_poly_lines_ex(Vector2(int(_sc["x"]), int(_sc["y"])), 8, _orad + 3, 22.5, 1, ICE)
+            # hack progress ring stays identical in both modes
+            if 0 <= hack_tgt < len(clusters) and hack_prog > 0:
+                _hc = clusters[hack_tgt]
+                _hr = _thalf * 1.1
+                draw_ring(Vector2(int(_hc["x"]), int(_hc["y"])), _hr, _hr + 3,
+                          -90, -90 + 360 * hack_prog, 24, DANGER)
+        else:
+            for idx, cc in enumerate(clusters):
+                x, y = int(cc["x"]), int(cc["y"]); c = cc["color"]; cl_on = (idx == cluster_sel)
+                rr = cc["radius"] if cc["count"] > 1 else 5
+                if cc["count"] == 1:
+                    draw_circle(x, y, 3, c)
+                else:
+                    r = cc["radius"]
+                    draw_circle(x, y, r, C(c.r, c.g, c.b, 210))
+                    draw_circle_lines(x, y, r, c)
+                    lbl = str(cc["count"])
+                    text(monoB, lbl, x - tw(monoB, lbl, 15) / 2, y - 9, 15, VOID)
+                    pp = (t * 1.6 + idx * 0.4) % 2.0             # breathing pulse
+                    if pp < 0.7:
+                        draw_circle_lines(x, y, int(r + 2 + pp * 10), C(c.r, c.g, c.b, int(120 * (1 - pp / 0.7))))
+                if cl_on:
+                    draw_circle_lines(x, y, rr + 5, HI)
+                    if int(t * 3) % 2 == 0:
+                        draw_circle_lines(x, y, rr + 8, ICE)
+                if idx == hack_tgt and hack_prog > 0:
+                    draw_ring(Vector2(x, y), rr + 4, rr + 7, -90, -90 + 360 * hack_prog, 24, DANGER)
 
         # ---- live module overlays on the map (ADS-B aircraft, MeshCore nodes) ----
         def _onmap(sx, sy):
