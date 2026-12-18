@@ -165,6 +165,15 @@ _SQ3 = 1.7320508075688772
 _HEX_CORNERS = ((2, 0), (1, 1), (-1, 1), (-2, 0), (-1, -1), (1, -1))
 # axial (dq, dr) step to the neighbour that shares corner[i-1]..corner[i] (edge i)
 _HEX_NEIGHBORS = ((1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1))
+# Persistent, module-scope raylib scratch, allocated once and reused every frame (see
+# wmp_map.py for the same idiom). draw_triangle_fan / draw_line_ex / draw_ring copy every
+# vertex into the rlgl batch during the call and never retain the pointer, so one shared
+# buffer can be refilled and redrawn per hex without any per-hex ffi allocation or GC churn.
+_HEX_FAN = None          # Vector2[8]: [center, c0..c5, c0] for one triangle-fan fill
+_HEX_SEG = None          # Vector2[2]: [start, end] for one wall / frame line, and ring centre
+# Corner geometry depends only on the view + the hex set, so it is recomputed only when a
+# cheap view signature changes; a standing map then does zero per-hex corner float-math.
+_HEX_GEO = {"sig": None, "corners": None}
 
 
 def draw_loot_tiles(clusters, cluster_sel, hack_tgt, hack_prog, coslat, cref):
@@ -172,6 +181,13 @@ def draw_loot_tiles(clusters, cluster_sel, hack_tgt, hack_prog, coslat, cref):
         return
     import pyray as _pr
     ffi = _pr.ffi
+    global _HEX_FAN, _HEX_SEG
+    if _HEX_FAN is None:
+        _HEX_FAN = ffi.new("Vector2[8]")
+        _HEX_SEG = ffi.new("Vector2[2]")
+    fan = _HEX_FAN
+    seg = _HEX_SEG
+    fan_ptr = ffi.addressof(fan, 0)
     anchor = clusters[0]
     _, q0, r0 = anchor["_key"]
     x0, y0 = anchor["x"], anchor["y"]
@@ -179,43 +195,76 @@ def draw_loot_tiles(clusters, cluster_sel, hack_tgt, hack_prog, coslat, cref):
     half_x = 0.5 * radius * (coslat / cref)
     half_y = 0.5 * _SQ3 * radius
     owners = {cc["_key"]: i for i, cc in enumerate(clusters)}
-    fans = []
     wall = C(139, 173, 186, 152)
     white = C(242, 250, 255, 255)
+    # corner geometry cache: 6 (x, y) floats per hex, keyed by a cheap view signature. On a
+    # static map this is a dict hit and no corner math runs; any pan/zoom/LOD or hex-count
+    # change shifts the signature and triggers a full recompute (centres are read live below,
+    # so fills and walls always use one self-consistent frame of geometry).
+    sig = (len(clusters), anchor["_key"], round(x0, 2), round(y0, 2),
+           round(radius, 3), round(half_x, 3))
+    geo = _HEX_GEO["corners"]
+    if geo is None or _HEX_GEO["sig"] != sig:
+        geo = []
+        for cc in clusters:
+            _, q, r = cc["_key"]
+            dq, dr = q - q0, r - r0
+            u, v = 3 * dq, dq + 2 * dr
+            geo.append([(x0 + (u + du) * half_x, y0 - (v + dv) * half_y) for du, dv in _HEX_CORNERS])
+        _HEX_GEO["sig"] = sig
+        _HEX_GEO["corners"] = geo
     # PASS 1: fills (alpha rises with the point count; vertices on the shared axial grid)
-    for cc in clusters:
-        _, q, r = cc["_key"]
-        dq, dr = q - q0, r - r0
-        u, v = 3 * dq, dq + 2 * dr
-        corners = [(x0 + (u + du) * half_x, y0 - (v + dv) * half_y) for du, dv in _HEX_CORNERS]
-        fan = ffi.new("Vector2[8]", [(cc["x"], cc["y"]), *corners, corners[0]])
-        fans.append(fan)
+    for idx, cc in enumerate(clusters):
+        corners = geo[idx]
+        fan[0].x = cc["x"]
+        fan[0].y = cc["y"]
+        for k in range(6):
+            cx, cy = corners[k]
+            fan[k + 1].x = cx
+            fan[k + 1].y = cy
+        fan[7].x = corners[0][0]
+        fan[7].y = corners[0][1]
         c = cc["color"]
         band = min(5, int(cc["count"]).bit_length() - 1)
         fill = C(c.r, c.g, c.b, 44 + 18 * band)
-        draw_triangle_fan(ffi.addressof(fan, 0), 8, fill)
+        draw_triangle_fan(fan_ptr, 8, fill)
     # PASS 2: walls (each shared edge drawn once, by the higher-indexed owner of the pair;
     # an edge touching the selected cell is left to the white frame below)
     for idx, cc in enumerate(clusters):
         if idx == cluster_sel:
             continue
         level, q, r = cc["_key"]
-        fan = fans[idx]
+        corners = geo[idx]
         for i, (dq, dr) in enumerate(_HEX_NEIGHBORS, start=1):
             peer = owners.get((level, q + dq, r + dr))
             if peer is not None and (peer < idx or peer == cluster_sel):
                 continue
-            draw_line_ex(fan[i], fan[i + 1], 1.0, wall)
+            ax, ay = corners[i - 1]
+            bx, by = corners[i % 6]
+            seg[0].x = ax
+            seg[0].y = ay
+            seg[1].x = bx
+            seg[1].y = by
+            draw_line_ex(seg[0], seg[1], 1.0, wall)
     # selected cell: full white frame
-    if 0 <= cluster_sel < len(fans):
-        fan = fans[cluster_sel]
+    if 0 <= cluster_sel < len(clusters):
+        corners = geo[cluster_sel]
         for i in range(1, 7):
-            draw_line_ex(fan[i], fan[i + 1], 3.0, white)
+            ax, ay = corners[i - 1]
+            bx, by = corners[i % 6]
+            seg[0].x = ax
+            seg[0].y = ay
+            seg[1].x = bx
+            seg[1].y = by
+            draw_line_ex(seg[0], seg[1], 3.0, white)
     # hack progress ring on the targeted hex
-    if 0 <= hack_tgt < len(fans) and hack_prog > 0.0:
+    if 0 <= hack_tgt < len(clusters) and hack_prog > 0.0:
         outer = 0.76 * min(2.0 * half_x, radius)
         inner = max(0.0, outer - 2.5)
-        draw_ring(fans[hack_tgt][0], inner, outer, -90.0, -90.0 + 360.0 * min(hack_prog, 1.0), 32, DANGER)
+        tgt = clusters[hack_tgt]
+        seg[0].x = tgt["x"]
+        seg[0].y = tgt["y"]
+        draw_ring(seg[0], inner, outer, -90.0, -90.0 + 360.0 * min(hack_prog, 1.0), 32, DANGER)
 
 # Faithful mirror of watchdogs/app.py MENU_CATS. Each item is the OG 5-tuple
 # (hotkey, label, cmd, state_key, input_type). cmd starting with "_" = host-side
