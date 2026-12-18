@@ -156,6 +156,67 @@ TEAL = C(34, 211, 219); MAGENTA = C(255, 46, 136); PURPLE = C(178, 59, 214)
 DANGER = C(255, 59, 48); SUCCESS = C(57, 255, 136); WARN = C(255, 176, 32); ICE = C(130, 220, 255)
 HI = C(232, 240, 248); TXT = C(159, 176, 195); DIM = C(92, 107, 125); GHOST = C(47, 59, 73)
 
+# Honeycomb (loot-tile) renderer. Hex vertices are built on the INTEGER axial grid so
+# neighbouring cells share bit-identical corners: fills go through draw_triangle_fan and
+# every wall is drawn EXACTLY ONCE (dedup by owner), giving a clean comb with no doubled
+# edges and no gaps. No per-hex numbers (the full info shows only on selection).
+_SQ3 = 1.7320508075688772
+# flat-top hex corner offsets in (du, dv) units of (half_x, half_y), ccw from the +x vertex
+_HEX_CORNERS = ((2, 0), (1, 1), (-1, 1), (-2, 0), (-1, -1), (1, -1))
+# axial (dq, dr) step to the neighbour that shares corner[i-1]..corner[i] (edge i)
+_HEX_NEIGHBORS = ((1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1))
+
+
+def draw_loot_tiles(clusters, cluster_sel, hack_tgt, hack_prog, coslat, cref):
+    if not clusters:
+        return
+    import pyray as _pr
+    ffi = _pr.ffi
+    anchor = clusters[0]
+    _, q0, r0 = anchor["_key"]
+    x0, y0 = anchor["x"], anchor["y"]
+    radius = anchor["_R"]
+    half_x = 0.5 * radius * (coslat / cref)
+    half_y = 0.5 * _SQ3 * radius
+    owners = {cc["_key"]: i for i, cc in enumerate(clusters)}
+    fans = []
+    wall = C(139, 173, 186, 152)
+    white = C(242, 250, 255, 255)
+    # PASS 1: fills (alpha rises with the point count; vertices on the shared axial grid)
+    for cc in clusters:
+        _, q, r = cc["_key"]
+        dq, dr = q - q0, r - r0
+        u, v = 3 * dq, dq + 2 * dr
+        corners = [(x0 + (u + du) * half_x, y0 - (v + dv) * half_y) for du, dv in _HEX_CORNERS]
+        fan = ffi.new("Vector2[8]", [(cc["x"], cc["y"]), *corners, corners[0]])
+        fans.append(fan)
+        c = cc["color"]
+        band = min(5, int(cc["count"]).bit_length() - 1)
+        fill = C(c.r, c.g, c.b, 44 + 18 * band)
+        draw_triangle_fan(ffi.addressof(fan, 0), 8, fill)
+    # PASS 2: walls (each shared edge drawn once, by the higher-indexed owner of the pair;
+    # an edge touching the selected cell is left to the white frame below)
+    for idx, cc in enumerate(clusters):
+        if idx == cluster_sel:
+            continue
+        level, q, r = cc["_key"]
+        fan = fans[idx]
+        for i, (dq, dr) in enumerate(_HEX_NEIGHBORS, start=1):
+            peer = owners.get((level, q + dq, r + dr))
+            if peer is not None and (peer < idx or peer == cluster_sel):
+                continue
+            draw_line_ex(fan[i], fan[i + 1], 1.0, wall)
+    # selected cell: full white frame
+    if 0 <= cluster_sel < len(fans):
+        fan = fans[cluster_sel]
+        for i in range(1, 7):
+            draw_line_ex(fan[i], fan[i + 1], 3.0, white)
+    # hack progress ring on the targeted hex
+    if 0 <= hack_tgt < len(fans) and hack_prog > 0.0:
+        outer = 0.76 * min(2.0 * half_x, radius)
+        inner = max(0.0, outer - 2.5)
+        draw_ring(fans[hack_tgt][0], inner, outer, -90.0, -90.0 + 360.0 * min(hack_prog, 1.0), 32, DANGER)
+
 # Faithful mirror of watchdogs/app.py MENU_CATS. Each item is the OG 5-tuple
 # (hotkey, label, cmd, state_key, input_type). cmd starting with "_" = host-side
 # Python action in the OG app; real ESP32 serial commands otherwise.
@@ -2878,35 +2939,11 @@ def main():
         _tiles = _cl_view["tiles"] and bool(clusters) and not field
 
         if _tiles:
-            # HONEYCOMB. Flat-top hexes drawn at the FULL cell radius so neighbours share
-            # walls (a real comb, no gaps, no overlap). NO per-hex numbers: the full info
-            # shows only when a cell is selected (info-chip + ENTER drill). Draw order
-            # groups like work (fills then outlines) so the GPU batch is not broken; alpha
-            # fills ride the standard blend mode (no begin/end_blend_mode here).
-            _R = clusters[0].get("_R", CL_TPX) if clusters else CL_TPX
-            _hr = _R                              # full circumradius -> shared walls
-            if _hr < 3:
-                _hr = 3.0
-            _white = C(242, 250, 255, 255)
-            # PASS 1: fills (alpha by count density; +20 on the selected cell)
-            for idx, cc in enumerate(clusters):
-                c = cc["color"]; n = cc["count"]
-                af = 56 if n == 1 else (77 if n < 10 else 97)
-                if idx == cluster_sel:
-                    af = min(255, af + 20)
-                draw_poly(Vector2(cc["x"], cc["y"]), 6, _hr, 0.0, C(c.r, c.g, c.b, af))
-            # PASS 2: walls (shared 1px type-colour edges; selected cell gets a white frame)
-            for idx, cc in enumerate(clusters):
-                c = cc["color"]
-                if idx == cluster_sel:
-                    draw_poly_lines_ex(Vector2(cc["x"], cc["y"]), 6, _hr, 0.0, 3, _white)
-                else:
-                    draw_poly_lines_ex(Vector2(cc["x"], cc["y"]), 6, _hr, 0.0, 1, C(c.r, c.g, c.b, 191))
-            # hack progress ring on the targeted hex
-            if 0 <= hack_tgt < len(clusters) and hack_prog > 0:
-                _hc = clusters[hack_tgt]
-                draw_ring(Vector2(int(_hc["x"]), int(_hc["y"])), _hr, _hr + 3,
-                          -90, -90 + 360 * hack_prog, 24, DANGER)
+            # HONEYCOMB. Vertices are computed on the shared integer axial grid so
+            # neighbours share corners bit-exactly; fills via triangle fans and each wall
+            # drawn exactly once -> a clean comb, no doubled edges, no gaps. No per-hex
+            # numbers (info shows only on selection). See draw_loot_tiles() at module scope.
+            draw_loot_tiles(clusters, cluster_sel, hack_tgt, hack_prog, coslat, _cl_idx["cref"])
         else:
             # SPARSE: additive halo glow + balloons (unchanged original marker look).
             if not field and clusters:
