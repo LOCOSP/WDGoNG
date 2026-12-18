@@ -717,7 +717,7 @@ def main():
     clusters = []            # current geographic clusters (recomputed on zoom/move)
     cl_cache_key = None      # (zoom, center) the clusters were built for
     cl_cache_t = 0.0
-    _cl_idx = {"n": 0, "levels": None, "lvl": 0}   # incremental geo cluster index (LOD grids)
+    _cl_idx = {"n": 0, "levels": None, "lvl": 0, "cref": None}   # incremental geo HEX index (honeycomb LOD bins)
     _cl_view = {"tiles": False}   # AUTO render mode: translucent tiles (dense) vs balloons (sparse)
     markers_on = load_ui_prefs().get("markers_on", True)   # [M] loot-balloon layer AUTO/OFF
     if not isinstance(markers_on, bool):
@@ -2659,80 +2659,101 @@ def main():
                 cl_cache_key = None          # force a rebuild this frame
             bk.set_status("Balony: AUTO" if markers_on else "Balony: WYL (M)")
 
-        # Clusters come from an INCREMENTAL geo index: every point is bucketed ONCE
-        # into world-space LOD grids (valid only grows -> we just append the tail),
-        # and each frame we project ONLY the cells inside the current view. That is
-        # O(visible clusters), never O(17k), so panning / GPS drift no longer rebuild
-        # the whole thing per frame. cl_cache_key/_t are left dead (kept for [M]).
-        CL_BASE = 0.00028        # deg, finest cell side (LOD level 0)
+        # Clusters come from an INCREMENTAL geo HEX index (honeycomb bins): every point
+        # is bucketed ONCE into flat-top hex grids at each LOD (valid only grows -> we
+        # just append the tail), and each frame we project ONLY the hexes in the view.
+        # O(visible cells), never O(17k): panning / GPS drift no longer rebuild per frame.
+        # Binning is in world coords (lon*coslat_ref, lat) so hexes stay regular on screen.
+        # cl_cache_key/_t are left dead (kept for [M]).
+        CL_HEX_BASE = 0.00028    # deg, finest hex circumradius (LOD level 0)
         CL_NLV = 17              # LOD levels, each 2x coarser than the one below
-        CL_TPX = 40.0            # target on-screen cell side in px (balloon spacing)
-        CL_CAP = 12000           # max cells scanned per frame (pole/zoom-out safety)
+        CL_TPX = 26.0            # target on-screen hex radius in px (amCharts honeycomb)
+        CL_CAP = 20000           # max hex cells scanned per frame (pole/zoom-out safety)
+        _SQ3 = 1.7320508075688772
         if not markers_on:
             # layer OFF: no clustering, no selection, no hack target on a hidden layer
             clusters = []; cluster_sel = -1; cluster_drill = False
         else:
             clusters = []
             try:
+                cref = _cl_idx["cref"]
+                if cref is None:                              # fix the lon scale once (city-local)
+                    _ml = _lc["med"][0] if _lc["med"] else (valid[0]["lat"] if valid else 0.0)
+                    cref = math.cos(math.radians(_ml)) or 1.0
+                    _cl_idx["cref"] = cref
                 lv = _cl_idx["levels"]
                 if lv is None or len(valid) < _cl_idx["n"]:
                     lv = [dict() for _ in range(CL_NLV)]      # (re)build from scratch
                     _cl_idx["levels"] = lv; _cl_idx["n"] = 0
                 if len(valid) > _cl_idx["n"]:                 # index only the NEW tail
-                    _cells = [CL_BASE * (1 << _L) for _L in range(CL_NLV)]
+                    _sz = [CL_HEX_BASE * (1 << _L) for _L in range(CL_NLV)]
                     for _pi in range(_cl_idx["n"], len(valid)):
                         p = valid[_pi]
                         la = p.get("lat"); lo = p.get("lon")
                         if not _ll_ok(la, lo):
                             continue
                         wfi = 1 if p.get("type") == "wifi" else 0
+                        wx = lo * cref; wy = la
                         for _L in range(CL_NLV):
-                            c = _cells[_L]
-                            k = (int(la // c), int(lo // c))
+                            s = _sz[_L]
+                            fq = (2.0 / 3.0 * wx) / s          # flat-top pixel->hex
+                            fr = (-1.0 / 3.0 * wx + _SQ3 / 3.0 * wy) / s
+                            xx = fq; zz = fr; yy = -xx - zz    # cube round
+                            rx = round(xx); ry = round(yy); rz = round(zz)
+                            dx = abs(rx - xx); dy = abs(ry - yy); dz = abs(rz - zz)
+                            if dx > dy and dx > dz:
+                                rx = -ry - rz
+                            elif dy > dz:
+                                ry = -rx - rz
+                            else:
+                                rz = -rx - ry
+                            k = (int(rx), int(rz))
                             a = lv[_L].get(k)
                             if a is None:
-                                lv[_L][k] = [1, la, lo, wfi, [p]]   # n,slat,slon,wf,pts
+                                lv[_L][k] = [1, wfi, [p]]      # n, wifi, pts
                             else:
-                                a[0] += 1; a[1] += la; a[2] += lo
-                                a[3] += wfi; a[4].append(p)
+                                a[0] += 1; a[1] += wfi; a[2].append(p)
                     _cl_idx["n"] = len(valid)
-                # pick the LOD level for this zoom; hysteresis (+/-0.6) stops flicker
+                # pick LOD so the projected hex radius ~ CL_TPX; hysteresis stops flicker
                 msc = mscale if mscale > 1e-9 else 1e-9
-                raw = math.log2((CL_TPX / msc) / CL_BASE)
+                raw = math.log2((CL_TPX / msc) / CL_HEX_BASE)
                 cur = _cl_idx["lvl"]
                 if raw > cur + 0.6 or raw < cur - 0.6:
                     cur = max(0, min(CL_NLV - 1, int(math.floor(raw + 0.5))))
                 _cl_idx["lvl"] = cur
-                cell = CL_BASE * (1 << cur)
-                # visible world-cell range from the view bounds (+1 cell of margin)
+                s = CL_HEX_BASE * (1 << cur)
                 _mw = msc * coslat
+                _R = s * msc                                  # projected hex circumradius (px)
+                # visible hex range: convert the 4 view corners to fractional axial (+margin)
                 lon_a = clon + (mapx0 - mcx) / _mw
                 lon_b = clon + (W - mcx) / _mw
                 lat_a = clat - (by0 - mcy) / msc
                 lat_b = clat - (by1 - mcy) / msc
-                lon_lo, lon_hi = (lon_a, lon_b) if lon_a <= lon_b else (lon_b, lon_a)
-                lat_lo, lat_hi = (lat_b, lat_a) if lat_a >= lat_b else (lat_a, lat_b)
-                ci_lo = int(math.floor(lat_lo / cell)) - 1
-                ci_hi = int(math.floor(lat_hi / cell)) + 1
-                cj_lo = int(math.floor(lon_lo / cell)) - 1
-                cj_hi = int(math.floor(lon_hi / cell)) + 1
+                _qs = []; _rs = []
+                for _lo2 in (lon_a, lon_b):
+                    for _la2 in (lat_a, lat_b):
+                        wx = _lo2 * cref; wy = _la2
+                        _qs.append((2.0 / 3.0 * wx) / s)
+                        _rs.append((-1.0 / 3.0 * wx + _SQ3 / 3.0 * wy) / s)
+                q_lo = int(math.floor(min(_qs))) - 1; q_hi = int(math.ceil(max(_qs))) + 1
+                r_lo = int(math.floor(min(_rs))) - 1; r_hi = int(math.ceil(max(_rs))) + 1
                 _ld = lv[cur]
-                if (ci_hi - ci_lo + 1) * (cj_hi - cj_lo + 1) <= CL_CAP:
-                    for ci in range(ci_lo, ci_hi + 1):
-                        for cj in range(cj_lo, cj_hi + 1):
-                            a = _ld.get((ci, cj))
+                if _ld and (q_hi - q_lo + 1) * (r_hi - r_lo + 1) <= CL_CAP:
+                    for q in range(q_lo, q_hi + 1):
+                        for r in range(r_lo, r_hi + 1):
+                            a = _ld.get((q, r))
                             if a is None:
                                 continue
-                            n = a[0]
-                            cenlat = a[1] / n; cenlon = a[2] / n
-                            sx = mcx + (cenlon - clon) * _mw
-                            sy = mcy - (cenlat - clat) * msc
-                            wf = a[3]
+                            n = a[0]; wf = a[1]
+                            wxc = s * (1.5 * q)                # flat-top hex->pixel (cell centre)
+                            wyc = s * (_SQ3 / 2.0 * q + _SQ3 * r)
+                            sx = mcx + (wxc / cref - clon) * _mw
+                            sy = mcy - (wyc - clat) * msc
                             clusters.append({
-                                "x": sx, "y": sy, "count": n, "points": a[4],
+                                "x": sx, "y": sy, "count": n, "points": a[2],
                                 "color": SUCCESS if wf >= (n - wf) else ICE,  # wifi=green bt=cyan
                                 "radius": (min(7 + n // 4, 18) if n > 1 else 3),
-                                "_key": (cur, ci, cj)})
+                                "_R": _R, "_key": (cur, q, r)})
             except Exception:
                 clusters = []          # a broken index must never kill the frame
             # pin the selection to its CELL, not to a list index: the view rebuilds
@@ -2840,83 +2861,71 @@ def main():
         else:
             hack_prog = 0.0
 
-        # ---- draw clusters (AUTO: translucent tiles when dense, balloons when sparse) ----
-        # AUTO mode by on-screen density: lots of visible clusters on a small keyboard
-        # screen turn the balloon field into noise, so we aggregate into translucent
-        # grid tiles instead. Hysteresis (two thresholds) keeps the mode from flickering
-        # when the visible count hovers near the switch point.
-        CL_TILES_ON = 60        # enter tile mode above this many visible clusters
-        CL_TILES_OFF = 42       # leave tile mode below this (~0.7 * ON)
-        _ncl = len(clusters)
+        # ---- draw clusters: AUTO honeycomb (dense) or balloons (sparse) ----
+        # A dense balloon field on this small screen reads as noise, so above a density
+        # threshold we show the hex bins as a translucent HONEYCOMB (amCharts style:
+        # flat-top hexes, a ~2.5px gap, the count centred). Hysteresis stops flicker.
+        _maxc = 0; _totap = 0
+        for cc in clusters:
+            _cn = cc["count"]; _totap += _cn
+            if _cn > _maxc:
+                _maxc = _cn
         if _cl_view["tiles"]:
-            if _ncl < CL_TILES_OFF:
+            if _maxc < 2 and _totap <= 32:
                 _cl_view["tiles"] = False
-        elif _ncl > CL_TILES_ON:
+        elif _maxc >= 2 or _totap >= 48:
             _cl_view["tiles"] = True
         _tiles = _cl_view["tiles"] and bool(clusters) and not field
-        # Halo pass: balloon mode only. ALL glows share ONE additive batch (each raylib
-        # blend-mode switch flushes the render batch). Tiles need no glow, so in tile
-        # mode we skip the additive pass entirely -> fewer flushes, not more.
-        if not field and clusters and not _tiles:
-            begin_blend_mode(BLEND_ADDITIVE)
-            for cc in clusters:
-                _hb_cx = int(cc["x"]); _hb_cy = int(cc["y"]); _hb_cc = cc["color"]
-                if cc["count"] == 1:
-                    halo(_hb_cx, _hb_cy, _hb_cc, ((10, 20), (6, 28)), batched=True)
-                else:
-                    _hb_cr = cc["radius"]
-                    halo(_hb_cx, _hb_cy, _hb_cc, ((_hb_cr + 10, 20), (_hb_cr + 4, 28)), batched=True)
-            end_blend_mode()
+
         if _tiles:
-            # DENSE: translucent aggregate tiles. Draw order groups like work so the GPU
-            # batch is never broken: all fills, then all dots, then all borders, then all
-            # counts, then the single selection highlight. The alpha fill uses a baked
-            # alpha colour on the standard blend mode, so NO begin/end_blend_mode here.
-            _tside = int(CL_TPX)                 # tile side ~ the geo cell spacing (40px)
-            _tin = 3                             # inset -> visible gaps between tiles
-            _thalf = _tside / 2.0
-            _tw2 = _tside - 2 * _tin
-            # PASS 1: fills (~20% alpha in the cluster's type colour)
-            for cc in clusters:
-                if cc["count"] == 1:
-                    continue
+            # HONEYCOMB. Flat-top hexes sized to tessellate with a ~2.5px gap. Draw order
+            # groups like work (fills -> outlines -> labels) so the GPU batch is not broken;
+            # alpha fills ride the standard blend mode (no begin/end_blend_mode here).
+            _R = clusters[0].get("_R", CL_TPX) if clusters else CL_TPX
+            _hr = _R - 1.443                     # gap g=2.5 -> draw radius = R - g/sqrt(3)
+            if _hr < 3:
+                _hr = 3.0
+            _white = C(242, 250, 255, 255)
+            _sh = C(0, 0, 0, 204)
+            # PASS 1: fills (alpha by count density; +20 on the selected cell)
+            for idx, cc in enumerate(clusters):
+                c = cc["color"]; n = cc["count"]
+                af = 56 if n == 1 else (77 if n < 10 else 97)
+                if idx == cluster_sel:
+                    af = min(255, af + 20)
+                draw_poly(Vector2(cc["x"], cc["y"]), 6, _hr, 0.0, C(c.r, c.g, c.b, af))
+            # PASS 2: outlines (type colour 1px; the selected cell gets a white 3px frame)
+            for idx, cc in enumerate(clusters):
                 c = cc["color"]
-                _tx = int(cc["x"] - _thalf + _tin); _ty = int(cc["y"] - _thalf + _tin)
-                draw_rectangle(_tx, _ty, _tw2, _tw2, C(c.r, c.g, c.b, 52))
-            # single APs stay small dots even in dense mode (no tile needed)
+                if idx == cluster_sel:
+                    draw_poly_lines_ex(Vector2(cc["x"], cc["y"]), 6, _hr, 0.0, 3, _white)
+                else:
+                    draw_poly_lines_ex(Vector2(cc["x"], cc["y"]), 6, _hr, 0.0, 1, C(c.r, c.g, c.b, 191))
+            # PASS 3: counts (every occupied hex; dark shadow then bright glyph)
             for cc in clusters:
-                if cc["count"] == 1:
-                    draw_circle(int(cc["x"]), int(cc["y"]), 3, cc["color"])
-            # PASS 2: borders (~2px full-opacity outline, readable over the dark map)
-            for cc in clusters:
-                if cc["count"] == 1:
-                    continue
-                c = cc["color"]
-                _tx = int(cc["x"] - _thalf + _tin); _ty = int(cc["y"] - _thalf + _tin)
-                draw_rectangle_lines_ex(Rectangle(_tx, _ty, _tw2, _tw2), 2, c)
-            # PASS 3: counts (dark shadow +1px, then bright glyph -> legible on alpha fill)
-            for cc in clusters:
-                if cc["count"] == 1:
-                    continue
-                lbl = str(cc["count"])
-                _lx = cc["x"] - tw(monoB, lbl, 15) / 2; _ly = cc["y"] - 9
-                text(monoB, lbl, _lx + 1, _ly + 1, 15, VOID)   # shadow
-                text(monoB, lbl, _lx, _ly, 15, HI)             # bright number
-            # PASS 4: selection = a pulsing octagon frame around the cell (ctOS style)
-            if 0 <= cluster_sel < len(clusters):
-                _sc = clusters[cluster_sel]
-                _spulse = (t * 2.0) % 1.0                       # 0..1 breathing
-                _orad = _thalf * 1.25 + 2 + _spulse * 3
-                draw_poly_lines_ex(Vector2(int(_sc["x"]), int(_sc["y"])), 8, _orad, 22.5, 2, HI)
-                if int(t * 3) % 2 == 0:
-                    draw_poly_lines_ex(Vector2(int(_sc["x"]), int(_sc["y"])), 8, _orad + 3, 22.5, 1, ICE)
-            # hack progress ring stays identical in both modes
+                n = cc["count"]
+                lbl = ("%dk" % (n // 1000)) if n >= 10000 else str(n)
+                fs = 14 if len(lbl) >= 4 else 16
+                _lx = cc["x"] - tw(monoB, lbl, fs) / 2.0; _ly = cc["y"] - fs / 2.0
+                text(monoB, lbl, _lx, _ly + 1, fs, _sh)        # shadow
+                text(monoB, lbl, _lx, _ly, fs, _white)         # bright number
+            # hack progress ring on the targeted hex
             if 0 <= hack_tgt < len(clusters) and hack_prog > 0:
                 _hc = clusters[hack_tgt]
-                _hr = _thalf * 1.1
                 draw_ring(Vector2(int(_hc["x"]), int(_hc["y"])), _hr, _hr + 3,
                           -90, -90 + 360 * hack_prog, 24, DANGER)
         else:
+            # SPARSE: additive halo glow + balloons (unchanged original marker look).
+            if not field and clusters:
+                begin_blend_mode(BLEND_ADDITIVE)
+                for cc in clusters:
+                    _hb_cx = int(cc["x"]); _hb_cy = int(cc["y"]); _hb_cc = cc["color"]
+                    if cc["count"] == 1:
+                        halo(_hb_cx, _hb_cy, _hb_cc, ((10, 20), (6, 28)), batched=True)
+                    else:
+                        _hb_cr = cc["radius"]
+                        halo(_hb_cx, _hb_cy, _hb_cc, ((_hb_cr + 10, 20), (_hb_cr + 4, 28)), batched=True)
+                end_blend_mode()
             for idx, cc in enumerate(clusters):
                 x, y = int(cc["x"]), int(cc["y"]); c = cc["color"]; cl_on = (idx == cluster_sel)
                 rr = cc["radius"] if cc["count"] > 1 else 5
