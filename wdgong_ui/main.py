@@ -2878,15 +2878,16 @@ def main():
         _tiles = _cl_view["tiles"] and bool(clusters) and not field
 
         if _tiles:
-            # HONEYCOMB. Flat-top hexes sized to tessellate with a ~2.5px gap. Draw order
-            # groups like work (fills -> outlines -> labels) so the GPU batch is not broken;
-            # alpha fills ride the standard blend mode (no begin/end_blend_mode here).
+            # HONEYCOMB. Flat-top hexes drawn at the FULL cell radius so neighbours share
+            # walls (a real comb, no gaps, no overlap). NO per-hex numbers: the full info
+            # shows only when a cell is selected (info-chip + ENTER drill). Draw order
+            # groups like work (fills then outlines) so the GPU batch is not broken; alpha
+            # fills ride the standard blend mode (no begin/end_blend_mode here).
             _R = clusters[0].get("_R", CL_TPX) if clusters else CL_TPX
-            _hr = _R - 1.443                     # gap g=2.5 -> draw radius = R - g/sqrt(3)
+            _hr = _R                              # full circumradius -> shared walls
             if _hr < 3:
                 _hr = 3.0
             _white = C(242, 250, 255, 255)
-            _sh = C(0, 0, 0, 204)
             # PASS 1: fills (alpha by count density; +20 on the selected cell)
             for idx, cc in enumerate(clusters):
                 c = cc["color"]; n = cc["count"]
@@ -2894,21 +2895,13 @@ def main():
                 if idx == cluster_sel:
                     af = min(255, af + 20)
                 draw_poly(Vector2(cc["x"], cc["y"]), 6, _hr, 0.0, C(c.r, c.g, c.b, af))
-            # PASS 2: outlines (type colour 1px; the selected cell gets a white 3px frame)
+            # PASS 2: walls (shared 1px type-colour edges; selected cell gets a white frame)
             for idx, cc in enumerate(clusters):
                 c = cc["color"]
                 if idx == cluster_sel:
                     draw_poly_lines_ex(Vector2(cc["x"], cc["y"]), 6, _hr, 0.0, 3, _white)
                 else:
                     draw_poly_lines_ex(Vector2(cc["x"], cc["y"]), 6, _hr, 0.0, 1, C(c.r, c.g, c.b, 191))
-            # PASS 3: counts (every occupied hex; dark shadow then bright glyph)
-            for cc in clusters:
-                n = cc["count"]
-                lbl = ("%dk" % (n // 1000)) if n >= 10000 else str(n)
-                fs = 14 if len(lbl) >= 4 else 16
-                _lx = cc["x"] - tw(monoB, lbl, fs) / 2.0; _ly = cc["y"] - fs / 2.0
-                text(monoB, lbl, _lx, _ly + 1, fs, _sh)        # shadow
-                text(monoB, lbl, _lx, _ly, fs, _white)         # bright number
             # hack progress ring on the targeted hex
             if 0 <= hack_tgt < len(clusters) and hack_prog > 0:
                 _hc = clusters[hack_tgt]
