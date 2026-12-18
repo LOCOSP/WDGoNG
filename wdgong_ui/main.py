@@ -711,11 +711,13 @@ def main():
     ZOOM_LABELS = [(0.6, "REGION"), (0.85, "CITY"), (1.0, "DISTRICT"),
                    (1.4, "STREET"), (1.9, "BLOCK"), (2.5, "CLOSE")]
     cluster_sel = -1         # selected cluster on the map (-1 = none / nav off)
+    cluster_sel_key = None   # cell-key of the selected cluster (survives GPS drift/rebuild)
     cluster_drill = False    # drill-down popup (individual nodes of a cluster) open
     cluster_scroll = 0       # scroll offset inside the drill-down popup
     clusters = []            # current geographic clusters (recomputed on zoom/move)
     cl_cache_key = None      # (zoom, center) the clusters were built for
     cl_cache_t = 0.0
+    _cl_idx = {"n": 0, "levels": None, "lvl": 0}   # incremental geo cluster index (LOD grids)
     markers_on = load_ui_prefs().get("markers_on", True)   # [M] loot-balloon layer AUTO/OFF
     if not isinstance(markers_on, bool):
         markers_on = True
@@ -2331,7 +2333,7 @@ def main():
             elif cluster_drill:
                 cluster_drill = False
             elif cluster_sel >= 0:
-                cluster_sel = -1
+                cluster_sel = -1; cluster_sel_key = None   # drop the pinned cell too
             elif prox_screen:
                 prox_screen = False
             elif cluster_screen:
@@ -2656,43 +2658,95 @@ def main():
                 cl_cache_key = None          # force a rebuild this frame
             bk.set_status("Balony: AUTO" if markers_on else "Balony: WYL (M)")
 
-        # rebuild clusters only when the view changes (zoom/center) or every 0.75s
-        ckey = (round(zoom, 3), round(clat, 4), round(clon, 4), mapx0)
+        # Clusters come from an INCREMENTAL geo index: every point is bucketed ONCE
+        # into world-space LOD grids (valid only grows -> we just append the tail),
+        # and each frame we project ONLY the cells inside the current view. That is
+        # O(visible clusters), never O(17k), so panning / GPS drift no longer rebuild
+        # the whole thing per frame. cl_cache_key/_t are left dead (kept for [M]).
+        CL_BASE = 0.00028        # deg, finest cell side (LOD level 0)
+        CL_NLV = 17              # LOD levels, each 2x coarser than the one below
+        CL_TPX = 40.0            # target on-screen cell side in px (balloon spacing)
+        CL_CAP = 12000           # max cells scanned per frame (pole/zoom-out safety)
         if not markers_on:
             # layer OFF: no clustering, no selection, no hack target on a hidden layer
             clusters = []; cluster_sel = -1; cluster_drill = False
-        elif ckey != cl_cache_key or t - cl_cache_t > 0.75:
-            cl_cache_key = ckey; cl_cache_t = t
-            CPX = 34; _grid = {}; _cls = []
-            for p in valid:
-                sx, sy = geo2scr(p["lat"], p["lon"])
-                if not (mapx0 - 40 < sx < W + 40 and by0 - 40 < sy < by1 + 40):
-                    continue
-                gx, gy = int(sx) // CPX, int(sy) // CPX
-                merged = False
-                for dx in (-1, 0, 1):
-                    for dy in (-1, 0, 1):
-                        for ci in _grid.get((gx + dx, gy + dy), ()):
-                            cc = _cls[ci]
-                            if (sx - cc["x"]) ** 2 + (sy - cc["y"]) ** 2 <= CPX * CPX:
-                                n = cc["count"]
-                                cc["x"] = (cc["x"] * n + sx) / (n + 1)
-                                cc["y"] = (cc["y"] * n + sy) / (n + 1)
-                                cc["points"].append(p); cc["count"] = n + 1
-                                merged = True; break
-                        if merged: break
-                    if merged: break
-                if not merged:
-                    _cls.append({"x": sx, "y": sy, "points": [p], "count": 1})
-                    _grid.setdefault((gx, gy), []).append(len(_cls) - 1)
-            for cc in _cls:
-                wf = sum(1 for p in cc["points"] if p.get("type") == "wifi")
-                cc["color"] = SUCCESS if wf >= (cc["count"] - wf) else ICE   # wifi=green bt=cyan
-                cc["radius"] = min(7 + cc["count"] // 4, 18) if cc["count"] > 1 else 3
-            clusters = _cls
-            if cluster_sel >= len(clusters):
+        else:
+            clusters = []
+            try:
+                lv = _cl_idx["levels"]
+                if lv is None or len(valid) < _cl_idx["n"]:
+                    lv = [dict() for _ in range(CL_NLV)]      # (re)build from scratch
+                    _cl_idx["levels"] = lv; _cl_idx["n"] = 0
+                if len(valid) > _cl_idx["n"]:                 # index only the NEW tail
+                    _cells = [CL_BASE * (1 << _L) for _L in range(CL_NLV)]
+                    for _pi in range(_cl_idx["n"], len(valid)):
+                        p = valid[_pi]
+                        la = p.get("lat"); lo = p.get("lon")
+                        if not _ll_ok(la, lo):
+                            continue
+                        wfi = 1 if p.get("type") == "wifi" else 0
+                        for _L in range(CL_NLV):
+                            c = _cells[_L]
+                            k = (int(la // c), int(lo // c))
+                            a = lv[_L].get(k)
+                            if a is None:
+                                lv[_L][k] = [1, la, lo, wfi, [p]]   # n,slat,slon,wf,pts
+                            else:
+                                a[0] += 1; a[1] += la; a[2] += lo
+                                a[3] += wfi; a[4].append(p)
+                    _cl_idx["n"] = len(valid)
+                # pick the LOD level for this zoom; hysteresis (+/-0.6) stops flicker
+                msc = mscale if mscale > 1e-9 else 1e-9
+                raw = math.log2((CL_TPX / msc) / CL_BASE)
+                cur = _cl_idx["lvl"]
+                if raw > cur + 0.6 or raw < cur - 0.6:
+                    cur = max(0, min(CL_NLV - 1, int(math.floor(raw + 0.5))))
+                _cl_idx["lvl"] = cur
+                cell = CL_BASE * (1 << cur)
+                # visible world-cell range from the view bounds (+1 cell of margin)
+                _mw = msc * coslat
+                lon_a = clon + (mapx0 - mcx) / _mw
+                lon_b = clon + (W - mcx) / _mw
+                lat_a = clat - (by0 - mcy) / msc
+                lat_b = clat - (by1 - mcy) / msc
+                lon_lo, lon_hi = (lon_a, lon_b) if lon_a <= lon_b else (lon_b, lon_a)
+                lat_lo, lat_hi = (lat_b, lat_a) if lat_a >= lat_b else (lat_a, lat_b)
+                ci_lo = int(math.floor(lat_lo / cell)) - 1
+                ci_hi = int(math.floor(lat_hi / cell)) + 1
+                cj_lo = int(math.floor(lon_lo / cell)) - 1
+                cj_hi = int(math.floor(lon_hi / cell)) + 1
+                _ld = lv[cur]
+                if (ci_hi - ci_lo + 1) * (cj_hi - cj_lo + 1) <= CL_CAP:
+                    for ci in range(ci_lo, ci_hi + 1):
+                        for cj in range(cj_lo, cj_hi + 1):
+                            a = _ld.get((ci, cj))
+                            if a is None:
+                                continue
+                            n = a[0]
+                            cenlat = a[1] / n; cenlon = a[2] / n
+                            sx = mcx + (cenlon - clon) * _mw
+                            sy = mcy - (cenlat - clat) * msc
+                            wf = a[3]
+                            clusters.append({
+                                "x": sx, "y": sy, "count": n, "points": a[4],
+                                "color": SUCCESS if wf >= (n - wf) else ICE,  # wifi=green bt=cyan
+                                "radius": (min(7 + n // 4, 18) if n > 1 else 3),
+                                "_key": (cur, ci, cj)})
+            except Exception:
+                clusters = []          # a broken index must never kill the frame
+            # pin the selection to its CELL, not to a list index: the view rebuilds
+            # clusters every frame, so a stored index would jump to a random cluster.
+            if cluster_sel_key is not None:
                 cluster_sel = -1
-                cluster_drill = False   # selected cluster vanished -> close its details too
+                for _i, _cc in enumerate(clusters):
+                    if _cc["_key"] == cluster_sel_key:
+                        cluster_sel = _i; break
+                if cluster_sel < 0:
+                    cluster_drill = False   # selected cluster vanished -> close details
+            elif 0 <= cluster_sel < len(clusters):
+                cluster_sel_key = clusters[cluster_sel]["_key"]   # adopt externally-set sel (test hook)
+            else:
+                cluster_sel = -1
 
         # ---- WMP vector map: under the game's grid / territory / markers ----
         _wmp_m = _wmp_state["map"]
@@ -2756,6 +2810,9 @@ def main():
         if no_overlay and clusters and not is_key_pressed(KEY_ESCAPE):   # ESC closed a screen this frame
             if is_key_pressed(KEY_C):
                 cluster_sel = -1 if cluster_sel >= 0 else nearest_cluster(0, 0, -1)
+                # remember the chosen cell so GPS drift can't reassign the selection
+                cluster_sel_key = (clusters[cluster_sel]["_key"]
+                                   if 0 <= cluster_sel < len(clusters) else None)
                 cluster_drill = False
             if cluster_sel >= 0 and not cluster_drill:
                 if is_key_pressed(KEY_ENTER):
@@ -2766,6 +2823,7 @@ def main():
                         _nn = nearest_cluster(_dx, _dy, cluster_sel)
                         if _nn >= 0:
                             cluster_sel = _nn
+                            cluster_sel_key = clusters[_nn]["_key"]
         # SPACE = hack the selected cluster (pwn its nodes)
         hack_tgt = -1
         if no_overlay and clusters and is_key_down(KEY_SPACE) and not is_key_pressed(KEY_ESCAPE):
