@@ -101,6 +101,37 @@ def save_text_size(name):
             os.close(dfd)
 
 
+def save_ui_pref(key, value):
+    """Persist one UI preference into ~/.wdgo/ui.json (atomic, best effort).
+    Same link-safe write as save_text_size, generalised to any key/value."""
+    p = _ui_prefs_path()
+    dfd = -1
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        state, d = _read_ui_prefs()
+        if state == "unsafe":
+            return                           # keep a file we would not read: never replace it blind
+        d[key] = value
+        dfd = os.open(os.path.dirname(p), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        tmp = ".ui.%d.%s.tmp" % (os.getpid(), os.urandom(4).hex())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(d, f)
+            os.replace(tmp, os.path.basename(p), src_dir_fd=dfd, dst_dir_fd=dfd)
+        except Exception:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+    except Exception:
+        pass
+    finally:
+        if dfd >= 0:
+            os.close(dfd)
+
+
 def initial_text_size():
     """Stored step name, defaulting to LARGE for new AND existing players."""
     name = load_ui_prefs().get("text_size")
@@ -685,6 +716,9 @@ def main():
     clusters = []            # current geographic clusters (recomputed on zoom/move)
     cl_cache_key = None      # (zoom, center) the clusters were built for
     cl_cache_t = 0.0
+    markers_on = load_ui_prefs().get("markers_on", True)   # [M] loot-balloon layer AUTO/OFF
+    if not isinstance(markers_on, bool):
+        markers_on = True
     _lc = {"n": -1, "valid": [], "med": None}   # loot filter cache: loot only grows, so key on length
     # The world map is WMP vector packs on plain black (no raster basemap).
     wl_screen = False        # whitelist editor
@@ -2612,9 +2646,22 @@ def main():
             return (isinstance(lat, (int, float)) and isinstance(lon, (int, float))
                     and math.isfinite(lat) and math.isfinite(lon))
 
+        # [M] toggles the loot-balloon layer (AUTO <-> OFF). OFF also SKIPS the O(n)
+        # clustering below (not just the draw), so a map with 17k+ captured points
+        # stops lagging when the player just wants to drive without the markers.
+        if no_overlay and is_key_pressed(KEY_M) and not is_key_pressed(KEY_ESCAPE):
+            markers_on = not markers_on
+            save_ui_pref("markers_on", markers_on)
+            if markers_on:
+                cl_cache_key = None          # force a rebuild this frame
+            bk.set_status("Balony: AUTO" if markers_on else "Balony: WYL (M)")
+
         # rebuild clusters only when the view changes (zoom/center) or every 0.75s
         ckey = (round(zoom, 3), round(clat, 4), round(clon, 4), mapx0)
-        if ckey != cl_cache_key or t - cl_cache_t > 0.75:
+        if not markers_on:
+            # layer OFF: no clustering, no selection, no hack target on a hidden layer
+            clusters = []; cluster_sel = -1; cluster_drill = False
+        elif ckey != cl_cache_key or t - cl_cache_t > 0.75:
             cl_cache_key = ckey; cl_cache_t = t
             CPX = 34; _grid = {}; _cls = []
             for p in valid:
@@ -4193,7 +4240,8 @@ def main():
         # key hints — tucked UNDER the brand + module chips (not crammed above
         # them), in TXT so they actually read against the bar
         hint = ("MENU   <-/-> tab   UP/DOWN item   ENTER run   TAB/ESC close"
-                if menu_open else "MAP  TAB=menu  C=cluster  ENTER=open  SPACE=hack  `=loot  P=creds  +/-=zoom  arrows=pan  0=home")
+                if menu_open else ("MAP  TAB=menu  C=cluster  ENTER=open  SPACE=hack  `=loot  P=creds  M=balony%s  +/-=zoom  arrows=pan  0=home"
+                                   % ("" if markers_on else ":WYL")))
         text(mono, hint, 20, 44, 15, TXT)
 
         # fleet-key import dialog (no camera on the uConsole: type / paste / file)
