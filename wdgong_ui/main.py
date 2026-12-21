@@ -6556,7 +6556,7 @@ def main():
                 _wantmap = {"vfo": "VFO", "scan": "SKANER", "aprs": "APRS RX",
                             "stream": "RSSI", "idle": "IDLE"}
                 _ml = _wantmap.get(_ust.get("want"), str(_ust.get("want") or "").upper())
-                _hs = "WDGWARS %s  /  %s  /  RX ONLY" % (_ust.get("version") or "UV-K5", _ml)
+                _hs = "%s  /  %s  /  RX ONLY" % (_ust.get("version") or "UV-K5", _ml)
                 text(mono, _hs, int(W - 32 - tw(mono, _hs, 24)), 30, 24, C(200, 255, 230, 220))
 
             # --- tabs (y 68..112) ---
