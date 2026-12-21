@@ -6416,11 +6416,11 @@ def main():
             _ust = bk.uvk5_status()
             AG = C(120, 230, 170, 255)
             draw_rectangle(0, 0, W, H, C(4, 10, 8, 255))
-            for _gx in range(0, W, 64): draw_line(_gx, 74, _gx, H, C(120, 230, 170, 7))
+            for _gx in range(0, W, 64): draw_line(_gx, 118, _gx, H, C(120, 230, 170, 7))
             draw_rectangle(0, 0, W, 46, C(9, 16, 13, 255)); draw_line(0, 46, W, 46, AG)
-            text(mono, "RADIO UV-K5", 14, 8, 20, AG)
+            gtext(dispB, "RADIO UV-K5", 24, 10, 24, AG, 1)
             _ro = "RX ONLY"
-            text(mono, _ro, W - 14 - tw(mono, _ro, 14), 10, 14, C(120, 230, 170, 160))
+            text(monoB, _ro, W - 24 - tw(monoB, _ro, 16), 14, 16, C(120, 230, 170, 180))
             if not _ust.get("connected"):
                 _cl = "laczenie / brak radia - wepnij kabel UV-K5 (programmer)"
                 _cc = WARN
@@ -6430,84 +6430,87 @@ def main():
                 _cl = "%s   %s%s" % (_ust.get("version", "UV-K5"), _md,
                                      ("   RSSI %d dBm" % _rssi) if isinstance(_rssi, int) else "")
                 _cc = C(200, 255, 230, 220)
-            text(mono, _cl, 14, 28, 13, _cc)
+            text(mono, _cl, 24, 56, 16, _cc)
             # tabs
             _tabs = ("STACJE", "WIADOMOSCI", "SKANER")
-            _tx = 12
+            _tx = 22
             for _i, _tn in enumerate(_tabs):
                 _on = (_i == uvk5_tab)
-                _tbw = int(tw(mono, _tn, 14)) + 18
-                draw_rectangle(_tx, 50, _tbw, 22, C(120, 230, 170, 45) if _on else C(20, 30, 26, 180))
-                if _on: draw_rectangle(_tx, 70, _tbw, 2, AG)
-                text(mono, _tn, _tx + 9, 54, 14, AG if _on else GHOST)
-                _tx += _tbw + 6
+                _tbw = int(tw(mono, _tn, 16)) + 28
+                draw_rectangle(_tx, 84, _tbw, 30, C(120, 230, 170, 45) if _on else C(20, 30, 26, 180))
+                if _on: draw_rectangle(_tx, 112, _tbw, 3, AG)
+                text(mono, _tn, _tx + 14, 90, 16, AG if _on else GHOST)
+                _tx += _tbw + 10
             text(mono, "[<-/->] zakladka   [UP/DN] wybor   [A] APRS wl/wyl   [ESC] mapa / wstecz",
-                 14, H - 22, 13, GHOST)
-            _by0, _by1 = 82, H - 30
+                 24, H - 32, 14, GHOST)
+            _by0, _by1 = 126, H - 44
             _now_m = time.monotonic()
             if uvk5_tab == 0:                      # STACJE
                 _sts = sorted(bk.uvk5_stations(), key=lambda s: -s.last_mono)
                 if not _sts:
                     text(mono, "Brak stacji. APRS RX na 144.800 MHz - czekam na pakiet.",
-                         16, _by0 + 8, 14, GHOST)
+                         24, _by0 + 10, 17, GHOST)
                 if _sts:
                     uvk5_sel = max(0, min(uvk5_sel, len(_sts) - 1))
-                _lw, _row = 300, 22
+                _lw, _row = 600, 32
                 _nshow = min(len(_sts), max(0, (_by1 - _by0) // _row))
                 for _i in range(_nshow):
                     _s = _sts[_i]; _yy = _by0 + _i * _row
                     if _i == uvk5_sel:
-                        draw_rectangle(8, _yy - 2, _lw, _row, C(120, 230, 170, 30))
+                        draw_rectangle(8, int(_yy - 3), _lw, _row, C(120, 230, 170, 30))
+                        draw_rectangle(8, int(_yy - 3), 3, _row, AG)
                     _pin = "o" if _s.has_position else ("~" if _s.approximate else "-")
-                    text(mono, "%-9.9s %3dp %s %4ds" % (str(_s.call), _s.count, _pin,
-                         int(_now_m - _s.last_mono)), 14, _yy, 14,
+                    text(mono, "%-9.9s %4dp %s %5ds" % (str(_s.call), _s.count, _pin,
+                         int(_now_m - _s.last_mono)), 20, _yy, 18,
                          AG if _i == uvk5_sel else C(200, 255, 230, 210))
                 if _sts and 0 <= uvk5_sel < len(_sts):
-                    _s = _sts[uvk5_sel]; _dx = 318
-                    draw_line(_dx - 8, _by0, _dx - 8, _by1, C(120, 230, 170, 40))
-                    text(mono, str(_s.call), _dx, _by0, 18, AG)
-                    _yy = _by0 + 26
+                    _s = _sts[uvk5_sel]; _dx = 648
+                    draw_line(_dx - 16, _by0, _dx - 16, _by1, C(120, 230, 170, 40))
+                    gtext(dispB, str(_s.call), _dx, _by0 - 6, 34, AG, 1)
+                    _yy = _by0 + 48
                     if _s.has_position:
-                        text(mono, "%.5f, %.5f" % (_s.lat, _s.lon), _dx, _yy, 14, C(200, 255, 230, 220)); _yy += 20
+                        text(mono, "%.5f, %.5f" % (_s.lat, _s.lon), _dx, _yy, 18, C(200, 255, 230, 220)); _yy += 30
                     elif _s.approximate:
-                        text(mono, "pozycja przyblizona", _dx, _yy, 14, WARN); _yy += 20
+                        text(mono, "pozycja przyblizona", _dx, _yy, 18, WARN); _yy += 30
                     else:
-                        text(mono, "bez pozycji (status/wiadomosc)", _dx, _yy, 13, GHOST); _yy += 20
+                        text(mono, "bez pozycji (status/wiadomosc)", _dx, _yy, 16, GHOST); _yy += 30
                     if _s.course is not None and _s.speed_kn is not None:
                         text(mono, "kurs %03d   %.0f kn (%.0f km/h)" % (_s.course, _s.speed_kn,
-                             _s.speed_kn * 1.852), _dx, _yy, 13, C(200, 255, 230, 200)); _yy += 18
+                             _s.speed_kn * 1.852), _dx, _yy, 16, C(200, 255, 230, 200)); _yy += 28
                     if _s.symbol:
-                        text(mono, "symbol %s   typ %s" % (_s.symbol, _s.kind), _dx, _yy, 12, GHOST); _yy += 18
+                        text(mono, "symbol %s   typ %s" % (_s.symbol, _s.kind), _dx, _yy, 16, GHOST); _yy += 28
                     if _s.comment:
-                        text(mono, str(_s.comment)[:38], _dx, _yy, 13, C(200, 255, 230, 200)); _yy += 18
+                        text(mono, str(_s.comment)[:52], _dx, _yy, 16, C(200, 255, 230, 200)); _yy += 28
                     text(mono, "pakietow: %d   %ds temu" % (_s.count, int(_now_m - _s.last_mono)),
-                         _dx, _yy, 12, GHOST)
+                         _dx, _yy, 16, GHOST)
             elif uvk5_tab == 1:                    # WIADOMOSCI
                 _msgs = _um.messages() if _um else []
                 if not _msgs:
                     text(mono, "Brak odebranych wiadomosci/biuletynow (to co slychac w eterze, RX).",
-                         16, _by0 + 8, 14, GHOST)
-                _row = 20; _maxn = max(1, (_by1 - _by0) // _row)
+                         24, _by0 + 10, 17, GHOST)
+                _row = 28; _maxn = max(1, (_by1 - _by0) // _row)
                 _view = list(reversed(_msgs))      # newest first
                 uvk5_msg_scroll = max(0, min(uvk5_msg_scroll, max(0, len(_view) - 1)))
                 _view = _view[uvk5_msg_scroll:uvk5_msg_scroll + _maxn]
                 for _i, _m in enumerate(_view):
                     _mono, _src, _k, _txt = _m; _yy = _by0 + _i * _row
                     _kc = ICE if _k == "message" else C(200, 220, 120, 255)
-                    text(mono, "%-9.9s" % str(_src), 14, _yy, 13, _kc)
-                    text(mono, str(_txt)[:52], 108, _yy, 13, C(200, 255, 230, 210))
-                    text(mono, "%ds" % int(_now_m - _mono), W - 56, _yy, 12, GHOST)
+                    text(mono, "%-9.9s" % str(_src), 20, _yy, 16, _kc)
+                    _ts = "%ds" % int(_now_m - _mono)
+                    text(mono, _ts, W - 24 - tw(mono, _ts, 14), _yy, 14, GHOST)
+                    text(mono, str(_txt)[:92], 170, _yy, 16, C(200, 255, 230, 210))
             else:                                  # SKANER / waterfall
                 _params, _rows = _um.sweeps() if _um else (None, [])
                 if not _rows or not _params:
                     text(mono, "Skaner 144.0-145.6 MHz (sweep)... zbieram probki.",
-                         16, _by0 + 8, 14, GHOST)
+                         24, _by0 + 10, 17, GHOST)
                 else:
                     _start, _step, _pts = _params
-                    _pw = (W - 20) / float(max(1, _pts))
-                    _rh = max(2.0, (_by1 - _by0 - 16) / float(max(1, len(_rows))))
+                    _pw = (W - 24) / float(max(1, _pts))
+                    _axis_h = 22
+                    _rh = max(2.0, (_by1 - _by0 - _axis_h) / float(max(1, len(_rows))))
                     for _ri, _rowd in enumerate(_rows):
-                        _yy = _by0 + 16 + _ri * _rh
+                        _yy = _by0 + _axis_h + _ri * _rh
                         for _ci, _dbm in enumerate(_rowd):
                             if _dbm is None: continue
                             _v = max(0.0, min(1.0, (_dbm + 150) / 110.0))
@@ -6515,12 +6518,12 @@ def main():
                                 _col = C(int(30 + _v * 70), int(70 + _v * 180), int(110 + _v * 120), 255)
                             else:
                                 _col = C(int(200 + _v * 55), int(230 - _v * 150), 50, 255)
-                            draw_rectangle(int(10 + _ci * _pw), int(_yy), max(1, int(_pw) + 1),
+                            draw_rectangle(int(12 + _ci * _pw), int(_yy), max(1, int(_pw) + 1),
                                            int(_rh) + 1, _col)
-                    for _fx in (0.0, 0.5, 1.0):
+                    for _fx in (0.0, 0.25, 0.5, 0.75, 1.0):
                         _f = _start + _fx * (_step * _pts)
-                        _px = int(10 + _fx * (W - 20))
-                        text(mono, "%.2f" % _f, min(W - 48, max(10, _px - 18)), _by0, 12, GHOST)
+                        _px = int(12 + _fx * (W - 24))
+                        text(mono, "%.2f" % _f, min(W - 60, max(12, _px - 24)), _by0, 14, GHOST)
 
         if prox_screen:
             PST = ("UNKNOWN", "WEAK", "NEAR", "CLOSE", "VERY CLOSE", "LOST")
