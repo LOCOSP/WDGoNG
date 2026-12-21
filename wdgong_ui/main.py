@@ -318,6 +318,7 @@ TABS = [
         ("p", "PipBoy Watch",     "_watch_connect",         "_watch",       None),
         ("y", "Proximity",        "_prox_toggle",           "_prox_toggle", None),
         ("z", "Prox Radar",       "_prox_view",             "_prox_view",   None),
+        ("r", "Radio UV-K5",      "_uvk5",                  "_uvk5",        None),
     ]),
     ("SYSTEM", SUCCESS, [
         ("x", "STOP ALL",         "stop",                   "_stop_all",    None),
@@ -392,6 +393,7 @@ MENU_DESC = {
     "PipBoy Watch": "Connect the PipBoy watch (BLE NUS, PIN).",
     "Proximity": "Proximity radar for other WDGWars players (BLE adv).",
     "Prox Radar": "Open the proximity radar screen.",
+    "Radio UV-K5": "Quansheng UV-K5 (WDGWARS) APRS receive - heard stations on the map. RX only (cable = no speaker/mic).",
     # SYSTEM
     "STOP ALL": "Stop all running attacks and scans.",
     "Text size": "Cycle the on-screen text size: NORMAL / LARGE / XL (saved). WDGO_UISCALE overrides it.",
@@ -3114,6 +3116,49 @@ def main():
             draw_circle(_hx + 4, _ay + 8, 4, C(TEAL.r, TEAL.g, TEAL.b, 150 + int(90 * math.sin(t * 3))))
             text(mono, "ADS-B RADAR", _hx + 16, _ay, 16, TEAL)
             text(mono, _astat, _hx + 16, _ay + 20, 13, C(TEAL.r, TEAL.g, TEAL.b, 200))
+        # ---- UV-K5 APRS stations overlay (heard stations: blip + callsign) ----
+        if bk.uvk5_on() and not field and mapx0 < W:
+            _ag = C(120, 230, 170, 255)                       # APRS green
+            _now_m = time.monotonic()
+            _shown = 0
+            begin_scissor_mode(mapx0, by0, W - mapx0, by1 - by0)
+            for _s in bk.uvk5_stations():
+                if _s.lat is None or _s.lon is None or getattr(_s, "approximate", False):
+                    continue
+                _age = _now_m - _s.last_mono
+                if _age > 1800:                               # >30 min: off the map
+                    continue
+                _sx, _sy = geo2scr(_s.lat, _s.lon)
+                if not _onmap(_sx, _sy):
+                    continue
+                _x, _y = int(_sx), int(_sy)
+                _al = 255 if _age <= 600 else max(60, int(255 * (1 - (_age - 600) / 1200.0)))
+                _col = C(_ag.r, _ag.g, _ag.b, _al)
+                if _s.course is not None and _s.speed_kn:      # heading/speed vector
+                    _tr = math.radians(_s.course)
+                    _vl = 8 + min(30, float(_s.speed_kn) * 0.5)
+                    draw_line_ex(Vector2(_x, _y),
+                                 Vector2(_x + math.sin(_tr) * _vl, _y - math.cos(_tr) * _vl), 2, _col)
+                draw_circle(_x, _y, 3, _col)
+                draw_circle_lines(_x, _y, 6, C(_ag.r, _ag.g, _ag.b, min(_al, 150)))
+                text(mono, str(_s.call)[:9], _x + 9, _y - 7, 13, _col)
+                _shown += 1
+            end_scissor_mode()
+            _st = bk.uvk5_status()
+            _rssi = _st.get("rssi")
+            _mode = (_st.get("radio_mode") or "").upper()
+            _line = "%d stacji%s%s" % (
+                _shown,
+                ("  RSSI %d dBm" % _rssi) if isinstance(_rssi, int) else "",
+                ("  " + _mode) if _mode else "")
+            _hx = mapx0 + 14
+            _ay = by0 + 60 + (52 if _adsb_live else 0)         # sit below the ADS-B header
+            _aw = int(max(tw(mono, "UV-K5 APRS", 16), tw(mono, _line, 13))) + 42
+            draw_rectangle(_hx - 6, _ay - 5, _aw, 46, C(5, 13, 10, 210))
+            draw_rectangle(_hx - 6, _ay - 5, 3, 46, _ag)
+            draw_circle(_hx + 4, _ay + 8, 4, C(_ag.r, _ag.g, _ag.b, 150 + int(90 * math.sin(t * 3))))
+            text(mono, "UV-K5 APRS", _hx + 16, _ay, 16, _ag)
+            text(mono, _line, _hx + 16, _ay + 20, 13, C(_ag.r, _ag.g, _ag.b, 200))
         # MeshCore nodes that advertised a position: node glyph + name
         _hb_mc = list(bk.mc_nodes())
         if not field and _hb_mc:                            # all node glows in one additive batch

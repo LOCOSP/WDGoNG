@@ -1218,6 +1218,19 @@ class Backend:
                 _sdr.prune_stale()
             except Exception:
                 pass
+        # UV-K5: its reader thread keeps the station table on its own, so we only
+        # drain the event queue (to bound it) and surface the meaningful ones -
+        # NOT the 4/s RSSI or per-packet APRS lines that would flood the terminal.
+        _uvk5 = self._mgrs.get("uvk5")
+        if _uvk5 is not None:
+            try:
+                for etype, data in _uvk5.poll_events():
+                    if etype in ("hello", "aprs_ok", "err", "error"):
+                        self._term("[UVK5] %s" % str(data)[:80],
+                                   "warn" if etype in ("err", "error") else "raw")
+                _uvk5.prune_stale()
+            except Exception:
+                pass
         now = time.time()
         if self.loot and self.loot.active and now - self._last_recalc > 3.0:
             try:
@@ -3804,6 +3817,9 @@ class Backend:
             elif name == "prox":
                 from watchdogs.proximity_manager import ProximityManager
                 obj = ProximityManager()
+            elif name == "uvk5":
+                from watchdogs.uvk5_manager import UVK5Manager
+                obj = UVK5Manager()
             elif name == "aio":
                 from watchdogs.aio_manager import AioManager
                 obj = AioManager
@@ -3847,6 +3863,8 @@ class Backend:
             "_meshcore_region": self._act_mc_region,
             "_prox_toggle": self._act_prox,
             "_prox_view": self._act_prox_view,
+            "_uvk5": self._act_uvk5,
+            "_uvk5_off": self._act_uvk5_off,
             "_whitelist": self._act_whitelist,
             "_bd_wip": lambda: self._term("[BD] BlueDucky BLE-HID - WIP (D-Bus, run OG game)", "warn"),
             "_race_wip": lambda: self._term("[RACE] Airoha BT exploit - WIP (bleak, run OG game)", "warn"),
@@ -3866,6 +3884,66 @@ class Backend:
         except Exception as exc:
             self._term(f"{cmd} error: {exc}", "warn")
         return True
+
+    # ---- Quansheng UV-K5 APRS receiver (RX-only) ----
+    def _act_uvk5(self) -> None:
+        """Connect the UV-K5 (if needed) and turn on APRS receive. Detection and
+        the serial handshake block ~1-2 s, so run them off the UI thread."""
+        m = self._mgr("uvk5")
+        if m is None:
+            self._term("[UVK5] manager unavailable", "warn")
+            return
+        if getattr(m, "connected", False):
+            m.request_aprs(True)
+            self._term("[UVK5] APRS RX on", "raw")
+            return
+        self._thread(lambda: self._uvk5_connect(m), "uvk5-connect")
+
+    def _uvk5_connect(self, m) -> None:
+        try:
+            from watchdogs.serial_manager import detect_esp32_port
+            esp = detect_esp32_port() or ""
+        except Exception:
+            esp = ""
+        try:
+            found = m.detect(exclude=(esp,))
+        except Exception as exc:
+            self._term("[UVK5] detekcja nie powiodła się: %s" % exc, "warn")
+            return
+        if not found:
+            self._term("[UVK5] radia nie znaleziono (wepnij kabel UV-K5)", "warn")
+            return
+        if len(found) > 1:
+            self._term("[UVK5] kilku kandydatów: %s - zostaw tylko UV-K5"
+                       % ", ".join(d for d, _ in found), "warn")
+            return
+        dev, ver = found[0]
+        if m.connect(dev):
+            self._term("[UVK5] %s @ %s - APRS RX" % (ver, dev), "raw")
+            if not m.has_aprs():
+                self._term("[UVK5] obraz %s bez APRS - tylko RSSI" % m.variant, "warn")
+            else:
+                m.request_aprs(True)
+        else:
+            self._term("[UVK5] brak hello na %s" % dev, "warn")
+
+    def _act_uvk5_off(self) -> None:
+        m = self._mgrs.get("uvk5")
+        if m is not None:
+            m.stop()
+            self._term("[UVK5] odłączone", "raw")
+
+    def uvk5_on(self) -> bool:
+        m = self._mgrs.get("uvk5")
+        return bool(m and getattr(m, "connected", False))
+
+    def uvk5_stations(self) -> list:
+        m = self._mgrs.get("uvk5")
+        return m.stations() if m is not None else []
+
+    def uvk5_status(self) -> dict:
+        m = self._mgrs.get("uvk5")
+        return m.status() if m is not None else {}
 
     # ---- SYSTEM toggles ----
     def _aio_gps(self, on: bool) -> None:
