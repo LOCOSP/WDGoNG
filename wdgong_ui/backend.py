@@ -3887,15 +3887,15 @@ class Backend:
 
     # ---- Quansheng UV-K5 APRS receiver (RX-only) ----
     def _act_uvk5(self) -> None:
-        """Connect the UV-K5 (if needed) and turn on APRS receive. Detection and
-        the serial handshake block ~1-2 s, so run them off the UI thread."""
+        """Connect the UV-K5 if needed. The Radio screen drives the receive mode
+        (VFO tune / APRS / spectrum scan) per its active tab, so this only ensures
+        a connection - it does not force a mode. Detection + handshake block ~1-2 s,
+        so they run off the UI thread."""
         m = self._mgr("uvk5")
         if m is None:
             self._term("[UVK5] manager unavailable", "warn")
             return
         if getattr(m, "connected", False):
-            m.request_aprs(True)
-            self._term("[UVK5] APRS RX on", "raw")
             return
         self._thread(lambda: self._uvk5_connect(m), "uvk5-connect")
 
@@ -3926,11 +3926,9 @@ class Backend:
                 return
             dev, ver = found[0]
             if m.connect(dev):
-                self._term("[UVK5] %s @ %s - APRS RX" % (ver, dev), "raw")
+                self._term("[UVK5] %s @ %s - polaczono (RX)" % (ver, dev), "raw")
                 if not m.has_aprs():
-                    self._term("[UVK5] obraz %s bez APRS - tylko RSSI" % m.variant, "warn")
-                else:
-                    m.request_aprs(True)
+                    self._term("[UVK5] obraz %s bez APRS - tylko RSSI/skan" % m.variant, "warn")
             else:
                 self._term("[UVK5] brak hello na %s" % dev, "warn")
         except Exception as exc:

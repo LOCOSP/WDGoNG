@@ -805,10 +805,25 @@ def main():
     loot_preview_scroll = 0  # scroll in the file preview
     loot_log_refresh_t = 0.0 # last journal auto-refresh time
     prox_screen = False      # WDGWARS proximity radar screen
-    uvk5_screen = False      # UV-K5 (WDGWARS radio) APRS receiver screen - RX only
-    uvk5_tab = 0             # 0 stacje, 1 wiadomosci, 2 skaner
-    uvk5_sel = 0             # wybrana stacja
+    uvk5_screen = False      # UV-K5 (WDGWARS radio) companion screen - RX only
+    uvk5_tab = 0             # 0 VFO, 1 SKANER, 2 STACJE, 3 WIADOMOSCI
+    uvk5_sel = 0             # wybrana stacja (zakladka STACJE)
     uvk5_msg_scroll = 0      # scroll feedu wiadomosci
+    uvk5_msg_count = 0       # ilu wiadomosci widziano (by nowy pakiet nie przewijal czytanego)
+    uvk5_vfo_mhz = 144.800   # VFO: zadana czestotliwosc RX
+    uvk5_vfo_mod = "fm"      # VFO: modulacja fm/am/usb/lsb
+    uvk5_vfo_bw = "narrow"   # VFO: pasmo narrow/wide
+    uvk5_step_khz = 12.5     # VFO: krok strojenia strzalkami
+    uvk5_edit = False        # VFO: tryb edycji cyfr czestotliwosci
+    uvk5_edit_digit = 0      # VFO: indeks zaznaczonej cyfry (0..7, kropka pomijana)
+    uvk5_edit_hz = 0         # VFO: robocza kopia czestotliwosci w Hz (bez dryfu float)
+    uvk5_preset_focus = False  # VFO: fokus na liscie presetow
+    uvk5_preset_sel = 0      # VFO: zaznaczony preset
+    uvk5_scan_cursor = -1    # SKANER: kursor punktu (-1 = sledz pik)
+    uvk5_peak_dbm = None     # S-meter: trzymany szczyt sygnalu
+    uvk5_peak_t = 0.0        # S-meter: czas ostatniej aktualizacji szczytu
+    uvk5_scan_seq = -1       # SKANER: ostatni seq sweepu (wykrycie swiezego pomiaru)
+    uvk5_scan_seq_t = 0.0    # SKANER: czas ostatniego nowego sweepu
     cluster_screen = False   # Cluster-core (node fleet) screen
     fleet_sel = 0            # selected row in the fleet health table (for manual channel pins)
     cluster_overlay = None   # fleet-screen modal: None | "release" | "export" (QR of the fleet key)
@@ -979,10 +994,15 @@ def main():
         loot_screen = True
     if os.environ.get("WDGO_PROX"):          # test hook: open proximity radar
         prox_screen = True
-    if os.environ.get("WDGO_UVK5"):          # test hook: open UV-K5 radio screen (value = initial tab)
+    if os.environ.get("WDGO_UVK5"):          # test hook: open UV-K5 radio screen (value = initial tab, new order 0=VFO..3=WIADOMOSCI)
         bk._mgr("uvk5"); bk.host_action("_uvk5", None); uvk5_screen = True
-        try: uvk5_tab = max(0, min(2, int(os.environ["WDGO_UVK5"])))
+        try: uvk5_tab = max(0, min(3, int(os.environ["WDGO_UVK5"])))
         except Exception: uvk5_tab = 0
+        _um0 = bk.uvk5()
+        if _um0:
+            if uvk5_tab == 0:   _um0.request_vfo(uvk5_vfo_mhz, uvk5_vfo_mod, uvk5_vfo_bw)
+            elif uvk5_tab == 1: _um0.request_scan(144.0, 0.025, 64)
+            else:               _um0.request_aprs(True)
     if os.environ.get("WDGO_CLUSTER"):       # test hook: select first cluster
         cluster_sel = 0
     if os.environ.get("WDGO_CLUSTER_SIM"):   # demo/test hook: open fleet screen + sim
@@ -1051,6 +1071,7 @@ def main():
         nonlocal et_screen, et_mode, et_sel, et_selected, portal_sel, portal_list, et_pending
         nonlocal msg_screen, msg_buf, msg_scroll, prox_screen, wl_screen, wl_sel, wl_scan
         nonlocal uvk5_screen, uvk5_tab, uvk5_sel, uvk5_msg_scroll
+        nonlocal uvk5_edit, uvk5_preset_focus, uvk5_scan_cursor
         nonlocal radio_screen, radio_sel
         nonlocal mon_screen, mon_cards, mon_band, mon_dwell, mon_scroll, mon_iw
         nonlocal mon_sel, mon_confirm, mon_msg, mon_prepick
@@ -1211,10 +1232,14 @@ def main():
             bk.prox_ensure(); prox_screen = True; return True
         if cmd == "_prox_toggle":
             bk.prox_toggle(); return
-        # UV-K5 (WDGWARS radio) APRS receiver screen - RX only
+        # UV-K5 (WDGWARS radio) companion screen - RX only. Default tab = VFO.
         if cmd == "_uvk5":
-            bk._mgr("uvk5"); bk.host_action("_uvk5", None)   # connect + APRS RX
+            bk._mgr("uvk5"); bk.host_action("_uvk5", None)   # only connects now (no mode)
             uvk5_screen = True; uvk5_tab = 0; uvk5_sel = 0; uvk5_msg_scroll = 0
+            uvk5_edit = False; uvk5_preset_focus = False; uvk5_scan_cursor = -1
+            _um = bk.uvk5()
+            if _um:
+                _um.request_vfo(uvk5_vfo_mhz, uvk5_vfo_mod, uvk5_vfo_bw)   # VFO mode + live S-meter
             return True
         # messenger screens
         if cmd == "_meshcore":
@@ -1968,21 +1993,92 @@ def main():
         if prox_screen and not _radio_top and is_key_pressed(KEY_O): bk.prox_toggle()
         if uvk5_screen and not _radio_top:
             _um = bk.uvk5()
-            if is_key_pressed(KEY_RIGHT) or is_key_pressed(KEY_LEFT):
-                _old = uvk5_tab
-                uvk5_tab = (uvk5_tab + (1 if is_key_pressed(KEY_RIGHT) else -1)) % 3
+            # Tabs: 0=VFO 1=SKANER 2=STACJE 3=WIADOMOSCI. One mode-request per switch
+            # (never per frame). While editing VFO digits, <-/-> pick the digit instead.
+            _in_edit = (uvk5_tab == 0 and uvk5_edit)
+            if (not _in_edit) and (is_key_pressed(KEY_RIGHT) or is_key_pressed(KEY_LEFT)):
+                uvk5_tab = (uvk5_tab + (1 if is_key_pressed(KEY_RIGHT) else -1)) % 4
+                uvk5_edit = False; uvk5_preset_focus = False
                 if _um:
-                    if uvk5_tab == 2:
-                        _um.request_scan(144.0, 0.025, 64)   # 2m sweep for the waterfall
-                    elif _old == 2:
-                        _um.request_aprs(True)               # left scanner -> APRS RX
-            if is_key_pressed(KEY_A) and _um:
+                    if uvk5_tab == 0:   _um.request_vfo(uvk5_vfo_mhz, uvk5_vfo_mod, uvk5_vfo_bw)
+                    elif uvk5_tab == 1: _um.request_scan(144.0, 0.025, 64)   # 2m sweep
+                    else:               _um.request_aprs(True)               # APRS RX
+            # [A] toggles APRS RX only where it makes sense (stations / messages)
+            if is_key_pressed(KEY_A) and _um and uvk5_tab in (2, 3):
                 _um.request_aprs(not bool(_um.status().get("aprs")))
-            if uvk5_tab == 0:
+            if uvk5_tab == 0:                               # --- VFO ---
+                if uvk5_edit:
+                    _eppos = (0, 1, 2, 4, 5, 6, 7, 8)       # string indices, '.' at 3 skipped
+                    _decades = {0: 100000000, 1: 10000000, 2: 1000000,
+                                4: 100000, 5: 10000, 6: 1000, 7: 100, 8: 10}
+                    if is_key_pressed(KEY_RIGHT): uvk5_edit_digit = min(7, uvk5_edit_digit + 1)
+                    if is_key_pressed(KEY_LEFT):  uvk5_edit_digit = max(0, uvk5_edit_digit - 1)
+                    _dec = _decades[_eppos[uvk5_edit_digit]]
+                    if is_key_pressed(KEY_UP):   uvk5_edit_hz = min(1300000000, uvk5_edit_hz + _dec)
+                    if is_key_pressed(KEY_DOWN): uvk5_edit_hz = max(1000000, uvk5_edit_hz - _dec)
+                    if is_key_pressed(KEY_M):
+                        _mods = ("fm", "am", "usb", "lsb")
+                        _ci = _mods.index(uvk5_vfo_mod) if uvk5_vfo_mod in _mods else 0
+                        uvk5_vfo_mod = _mods[(_ci + 1) % 4]
+                    if is_key_pressed(KEY_B):
+                        uvk5_vfo_bw = "wide" if uvk5_vfo_bw == "narrow" else "narrow"
+                    if is_key_pressed(KEY_ENTER):
+                        uvk5_vfo_mhz = int(uvk5_edit_hz) / 1000000.0
+                        uvk5_edit = False
+                        if _um: _um.set_vfo_freq(uvk5_vfo_mhz, uvk5_vfo_mod, uvk5_vfo_bw)
+                elif uvk5_preset_focus:
+                    _ps = _um.presets() if _um else []
+                    if _ps:
+                        if is_key_pressed(KEY_DOWN): uvk5_preset_sel = min(len(_ps) - 1, uvk5_preset_sel + 1)
+                        if is_key_pressed(KEY_UP):   uvk5_preset_sel = max(0, uvk5_preset_sel - 1)
+                        if is_key_pressed(KEY_ENTER):
+                            _lbl, _mhz, _mod, _bw = _ps[max(0, min(uvk5_preset_sel, len(_ps) - 1))]
+                            uvk5_vfo_mhz = _mhz; uvk5_vfo_mod = _mod; uvk5_vfo_bw = _bw
+                            uvk5_preset_focus = False
+                            if _um: _um.set_vfo_freq(uvk5_vfo_mhz, uvk5_vfo_mod, uvk5_vfo_bw)
+                    if is_key_pressed(KEY_P): uvk5_preset_focus = False
+                else:
+                    _step_hz = int(round(uvk5_step_khz * 1000))
+                    _hz = int(round(uvk5_vfo_mhz * 1000000))
+                    if is_key_pressed(KEY_UP):
+                        _hz = min(1300000000, _hz + _step_hz); uvk5_vfo_mhz = _hz / 1000000.0
+                        if _um: _um.set_vfo_freq(uvk5_vfo_mhz, uvk5_vfo_mod, uvk5_vfo_bw)
+                    if is_key_pressed(KEY_DOWN):
+                        _hz = max(1000000, _hz - _step_hz); uvk5_vfo_mhz = _hz / 1000000.0
+                        if _um: _um.set_vfo_freq(uvk5_vfo_mhz, uvk5_vfo_mod, uvk5_vfo_bw)
+                    if is_key_pressed(KEY_K):
+                        _steps = (5, 6.25, 12.5, 25, 100)
+                        try: _si = _steps.index(uvk5_step_khz)
+                        except ValueError: _si = 2
+                        uvk5_step_khz = _steps[(_si + 1) % len(_steps)]
+                    if is_key_pressed(KEY_ENTER):
+                        uvk5_edit = True; uvk5_edit_digit = 0
+                        uvk5_edit_hz = int(round(uvk5_vfo_mhz * 1000000))
+                    if is_key_pressed(KEY_P):
+                        uvk5_preset_focus = True; uvk5_preset_sel = max(0, min(uvk5_preset_sel, 3))
+            elif uvk5_tab == 1:                             # --- SKANER ---
+                _lp, _lr, _lseq = _um.latest_sweep() if _um else (None, None, 0)
+                _npts = _lp[2] if _lp else 0
+                _pk = None
+                if _lr:
+                    for _ci, _d in enumerate(_lr):
+                        if _d is not None and (_pk is None or _d > _lr[_pk]): _pk = _ci
+                if _npts and (is_key_pressed(KEY_UP) or is_key_pressed(KEY_DOWN)):
+                    _cur = uvk5_scan_cursor if uvk5_scan_cursor >= 0 else (_pk if _pk is not None else 0)
+                    _cur += (1 if is_key_pressed(KEY_UP) else -1)
+                    uvk5_scan_cursor = max(0, min(_npts - 1, _cur))
+                if is_key_pressed(KEY_P): uvk5_scan_cursor = -1
+                if is_key_pressed(KEY_ENTER) and _lp:
+                    _idx = uvk5_scan_cursor if uvk5_scan_cursor >= 0 else (_pk if _pk is not None else -1)
+                    if _idx is not None and _idx >= 0:
+                        uvk5_vfo_mhz = _lp[0] + _idx * _lp[1]
+                        uvk5_tab = 0; uvk5_edit = False; uvk5_preset_focus = False
+                        if _um: _um.request_vfo(uvk5_vfo_mhz, uvk5_vfo_mod, uvk5_vfo_bw)
+            elif uvk5_tab == 2:                             # --- STACJE ---
                 _nst = len(bk.uvk5_stations())
                 if is_key_pressed(KEY_DOWN): uvk5_sel = min(max(0, _nst - 1), uvk5_sel + 1)
                 if is_key_pressed(KEY_UP):   uvk5_sel = max(0, uvk5_sel - 1)
-            elif uvk5_tab == 1:
+            else:                                           # --- WIADOMOSCI ---
                 if is_key_pressed(KEY_DOWN): uvk5_msg_scroll += 1
                 if is_key_pressed(KEY_UP):   uvk5_msg_scroll = max(0, uvk5_msg_scroll - 1)
         if cluster_screen and not confirming and not _radio_top:      # cluster fleet screen
@@ -2484,10 +2580,14 @@ def main():
             elif prox_screen:
                 prox_screen = False
             elif uvk5_screen:
-                _um = bk.uvk5()
-                if uvk5_tab == 2 and _um:
-                    _um.request_aprs(True)      # leaving the scanner -> resume APRS RX
-                uvk5_screen = False
+                # ESC backs out of sub-states first (edit / preset list), then the
+                # screen itself. Closing does NOT change the radio mode.
+                if uvk5_edit:
+                    uvk5_edit = False
+                elif uvk5_preset_focus:
+                    uvk5_preset_focus = False
+                else:
+                    uvk5_screen = False
             elif cluster_screen:
                 cluster_screen = False
                 if bk.cluster_active():
@@ -6414,116 +6514,326 @@ def main():
         if uvk5_screen:
             _um = bk.uvk5()
             _ust = bk.uvk5_status()
-            AG = C(120, 230, 170, 255)
-            draw_rectangle(0, 0, W, H, C(4, 10, 8, 255))
-            for _gx in range(0, W, 64): draw_line(_gx, 118, _gx, H, C(120, 230, 170, 7))
-            draw_rectangle(0, 0, W, 46, C(9, 16, 13, 255)); draw_line(0, 46, W, 46, AG)
-            gtext(dispB, "RADIO UV-K5", 24, 10, 24, AG, 1)
-            _ro = "RX ONLY"
-            text(monoB, _ro, W - 24 - tw(monoB, _ro, 16), 14, 16, C(120, 230, 170, 180))
-            if not _ust.get("connected"):
-                _cl = "laczenie / brak radia - wepnij kabel UV-K5 (programmer)"
-                _cc = WARN
+            AG = C(120, 230, 170, 255)          # lokalny zielony
+            UG = C(169, 188, 199, 255)           # przygaszony (GHOST za ciemny tu)
+            _now_m = time.monotonic()
+            _conn = bool(_ust.get("connected"))
+
+            def _heat(_d):
+                _STOPS = ((-140, (16, 27, 43)), (-120, (36, 71, 111)),
+                          (-100, (22, 125, 152)), (-80, (82, 200, 163)),
+                          (-60, (241, 204, 100)), (-40, (255, 128, 91)))
+                if _d is None: return C(10, 16, 24, 255)
+                if _d <= -140: _r, _g, _b = _STOPS[0][1]
+                elif _d >= -40: _r, _g, _b = _STOPS[-1][1]
+                else:
+                    _r, _g, _b = _STOPS[-1][1]
+                    for _k in range(len(_STOPS) - 1):
+                        _a0, _c0 = _STOPS[_k]; _a1, _c1 = _STOPS[_k + 1]
+                        if _a0 <= _d <= _a1:
+                            _t = (_d - _a0) / float(_a1 - _a0)
+                            _r = _c0[0] + (_c1[0] - _c0[0]) * _t
+                            _g = _c0[1] + (_c1[1] - _c0[1]) * _t
+                            _b = _c0[2] + (_c1[2] - _c0[2]) * _t
+                            break
+                return C(int(_r), int(_g), int(_b), 255)
+
+            def _modestr(_mod, _bw):
+                if _mod == "fm": return "NFM" if _bw == "narrow" else "FM"
+                return str(_mod).upper()
+
+            # background + faint vertical grid in the content area
+            draw_rectangle(0, 0, int(W), int(H), C(4, 10, 8, 255))
+            for _gx in range(0, int(W), 64):
+                draw_line(int(_gx), 128, int(_gx), 644, C(120, 230, 170, 7))
+
+            # --- header (y 16..60) ---
+            gtext(dispB, "RADIO UV-K5", 32, 16, 36, AG, 1)
+            if not _conn:
+                _hs = "BRAK POLACZENIA"
+                text(dispB, _hs, int(W - 32 - tw(dispB, _hs, 28)), 24, 28, WARN)
             else:
-                _rssi = _ust.get("rssi")
-                _md = "APRS RX" if _ust.get("aprs") else ((_ust.get("radio_mode") or "idle").upper())
-                _cl = "%s   %s%s" % (_ust.get("version", "UV-K5"), _md,
-                                     ("   RSSI %d dBm" % _rssi) if isinstance(_rssi, int) else "")
-                _cc = C(200, 255, 230, 220)
-            text(mono, _cl, 24, 56, 16, _cc)
-            # tabs
-            _tabs = ("STACJE", "WIADOMOSCI", "SKANER")
-            _tx = 22
+                _wantmap = {"vfo": "VFO", "scan": "SKANER", "aprs": "APRS RX",
+                            "stream": "RSSI", "idle": "IDLE"}
+                _ml = _wantmap.get(_ust.get("want"), str(_ust.get("want") or "").upper())
+                _hs = "WDGWARS %s  /  %s  /  RX ONLY" % (_ust.get("version") or "UV-K5", _ml)
+                text(mono, _hs, int(W - 32 - tw(mono, _hs, 24)), 30, 24, C(200, 255, 230, 220))
+
+            # --- tabs (y 68..112) ---
+            _tabs = ("VFO", "SKANER", "STACJE", "WIADOMOSCI")
+            _tabx = 32
             for _i, _tn in enumerate(_tabs):
                 _on = (_i == uvk5_tab)
-                _tbw = int(tw(mono, _tn, 16)) + 28
-                draw_rectangle(_tx, 84, _tbw, 30, C(120, 230, 170, 45) if _on else C(20, 30, 26, 180))
-                if _on: draw_rectangle(_tx, 112, _tbw, 3, AG)
-                text(mono, _tn, _tx + 14, 90, 16, AG if _on else GHOST)
-                _tx += _tbw + 10
-            text(mono, "[<-/->] zakladka   [UP/DN] wybor   [A] APRS wl/wyl   [ESC] mapa / wstecz",
-                 24, H - 32, 14, GHOST)
-            _by0, _by1 = 126, H - 44
-            _now_m = time.monotonic()
-            if uvk5_tab == 0:                      # STACJE
+                text(dispB, _tn, int(_tabx), 72, 28, HI if _on else UG)
+                if _on:
+                    draw_rectangle(int(_tabx), 108, int(tw(dispB, _tn, 28)), 4, AG)
+                _tabx += 304
+
+            # ============================ VFO ============================
+            if uvk5_tab == 0:
+                # frequency panel (32,128,792,188)
+                draw_rectangle(32, 128, 792, 188, C(9, 18, 14, 255))
+                draw_rectangle_lines_ex(Rectangle(32, 128, 792, 188), 1, C(120, 230, 170, 45))
+                _scl = _scale_box[0]
+                if uvk5_edit:
+                    text(monoB, "EDYCJA", 48, 142, 24, ICE)
+                    _hz = int(uvk5_edit_hz)
+                    _fs = "%03d.%05d" % (_hz // 1000000, (_hz % 1000000) // 10)
+                else:
+                    text(monoB, "CZESTOTLIWOSC RX", 48, 142, 24, UG)
+                    _hz = int(round(uvk5_vfo_mhz * 1000000))
+                    _ip, _fp = ("%.5f" % (_hz / 1000000.0)).split(".")
+                    _fp = _fp.rstrip("0")
+                    if len(_fp) < 3: _fp = (_fp + "000")[:3]
+                    _fs = _ip + "." + _fp
+                gtext(monoB, _fs, 48, 176, 80, AG, 1)
+                _numw = tw(monoB, _fs, 80)
+                _mhzy = 176 + int((80 - 32) * _scl)
+                text(mono, "MHz", int(48 + _numw + 14), int(_mhzy), 32, UG)
+                if uvk5_edit:
+                    _charw = tw(monoB, "0", 80)
+                    _si = (0, 1, 2, 4, 5, 6, 7, 8)[max(0, min(7, uvk5_edit_digit))]
+                    _ux = 48 + _si * _charw
+                    _uy = 176 + int(80 * _scl) + 2
+                    draw_rectangle(int(_ux), int(_uy), int(_charw), 4, ICE)
+
+                # parameters (32,328,792,68)
+                draw_rectangle(32, 328, 792, 68, C(9, 16, 13, 255))
+                _bwtxt = "FILTR WASKI" if uvk5_vfo_bw == "narrow" else "FILTR SZEROKI"
+                text(monoB, "%s     %s     KROK %g kHz"
+                     % (_modestr(uvk5_vfo_mod, uvk5_vfo_bw), _bwtxt, uvk5_step_khz),
+                     48, 346, 26, C(200, 255, 230, 220))
+
+                # S-METER (32,408,792,236)
+                draw_rectangle(32, 408, 792, 236, C(9, 16, 13, 255))
+                draw_rectangle_lines_ex(Rectangle(32, 408, 792, 236), 1, C(120, 230, 170, 30))
+                text(monoB, "SILA SYGNALU", 48, 424, 28, UG)
+                _rssi = _ust.get("rssi"); _age = _ust.get("rssi_age")
+                _live = (_conn and isinstance(_rssi, (int, float))
+                         and (_age is None or _age <= 0.8))
+                _rtxt = ("%d dBm" % int(_rssi)) if _live else "— dBm"
+                text(monoB, _rtxt, int(824 - 24 - tw(monoB, _rtxt, 40)), 420, 40,
+                     AG if _live else UG)
+                _bx, _by = 56, 504
+                _segw, _segh, _gap = 19, 32, 4
+                _lit = max(0, min(32, int((_rssi + 130) / 2.5))) if _live else 0
+                for _i in range(32):
+                    _sx = _bx + _i * (_segw + _gap)
+                    _full = TEAL if _i < 16 else (AG if _i < 24 else WARN)
+                    if _i < _lit:
+                        _col = _full
+                    else:
+                        _col = C(_full.r // 6, _full.g // 6, _full.b // 6, 255)
+                    draw_rectangle(int(_sx), int(_by), int(_segw), int(_segh), _col)
+                # peak-hold marker (~1 s)
+                if _live:
+                    if uvk5_peak_dbm is None or _rssi >= uvk5_peak_dbm:
+                        uvk5_peak_dbm = _rssi; uvk5_peak_t = _now_m
+                    elif (_now_m - uvk5_peak_t) > 1.0:
+                        uvk5_peak_dbm = _rssi; uvk5_peak_t = _now_m
+                    _pl = max(0, min(32, int((uvk5_peak_dbm + 130) / 2.5)))
+                    if _pl > 0:
+                        _psx = _bx + (_pl - 1) * (_segw + _gap) + _segw
+                        draw_rectangle(int(_psx), int(_by - 4), 2, int(_segh + 8), HI)
+                for _dbm, _seg in ((-130, 0), (-110, 8), (-90, 16), (-70, 24), (-50, 32)):
+                    _lx = _bx + _seg * (_segw + _gap)
+                    _ls = "%d" % _dbm
+                    text(mono, _ls, int(_lx - tw(mono, _ls, 22) / 2.0), 548, 22, UG)
+                _rm = str(_ust.get("radio_mode") or "idle").upper()
+                text(mono, "STATE %s     SQL %s" % (_rm, "OTWARTY" if _live else "ZAMKNIETY"),
+                     48, 596, 22, UG)
+
+                # PRESETY (840,128,408,516)
+                draw_rectangle(840, 128, 408, 516, C(9, 18, 14, 255))
+                draw_rectangle_lines_ex(Rectangle(840, 128, 408, 516), 1, C(120, 230, 170, 45))
+                text(dispB, "PRESETY", 856, 140, 28, AG)
+                _ps = _um.presets() if _um else []
+                _curf = _um.vfo_freq() if _um else uvk5_vfo_mhz
+                _py = 188
+                for _i, _pr in enumerate(_ps):
+                    _lbl, _mhz, _mod, _bw = _pr
+                    _psel = (uvk5_preset_focus and _i == uvk5_preset_sel)
+                    if _psel:
+                        draw_rectangle_lines_ex(Rectangle(848, _py - 6, 392, 64), 2, ICE)
+                    _tuned = (_curf is not None and abs(_curf - _mhz) < 1e-4)
+                    text(dispB, ("● " if _tuned else "") + str(_lbl), 864, int(_py), 26,
+                         HI if _psel else C(200, 255, 230, 220))
+                    text(mono, "%g MHz" % _mhz, 864, int(_py + 34), 24, UG)
+                    _py += 72
+
+                _hint = ("[<-/->] cyfra   [UP/DN] +/-   [M] mod   [B] pasmo   [ENTER] OK   [ESC] anuluj"
+                         if uvk5_edit else
+                         ("[UP/DN] wybor   [ENTER] zastosuj   [P]/[ESC] zamknij liste"
+                          if uvk5_preset_focus else
+                          "[UP/DN] krok %g kHz   [K] krok   [ENTER] edycja   [P] presety   [<-/->] zakladka   [ESC] mapa" % uvk5_step_khz))
+                text(mono, _hint, 32, 660, 22, UG)
+
+            # ========================== SKANER ==========================
+            elif uvk5_tab == 1:
+                _lp, _lr, _lseq = _um.latest_sweep() if _um else (None, None, 0)
+                _params, _rows = _um.sweeps() if _um else (None, [])
+                if _lseq != uvk5_scan_seq:
+                    uvk5_scan_seq = _lseq; uvk5_scan_seq_t = _now_m
+                _stale = (_now_m - uvk5_scan_seq_t) > 2.0
+                _sx0, _sy0, _sw, _sh = 112, 180, 1088, 240
+                _wx, _wy, _ww, _wh = 112, 468, 1088, 160
+
+                # readout bar (32,128,1216,44)
+                draw_rectangle(32, 128, 1216, 44, C(9, 16, 13, 255))
+                if not _lp or not _lr:
+                    text(mono, "Skaner 2m (sweep)... zbieram probki.", 48, 138, 22, UG)
+                    _pk = None; _curi = 0; _pts = 0; _start = 144.0; _step = 0.025
+                else:
+                    _start, _step, _pts = _lp
+                    _pk = None
+                    for _ci, _d in enumerate(_lr):
+                        if _d is not None and (_pk is None or _d > _lr[_pk]): _pk = _ci
+                    _curi = uvk5_scan_cursor if uvk5_scan_cursor >= 0 else (_pk if _pk is not None else 0)
+                    _curi = max(0, min(_pts - 1, _curi))
+                    _agestr = "%.1f s" % max(0.0, _now_m - uvk5_scan_seq_t)
+                    _ax = int(1248 - tw(mono, _agestr, 22))
+                    text(mono, _agestr, _ax, 138, 22, UG)
+                    if uvk5_scan_cursor >= 0 and _pk is not None and _curi != _pk:
+                        _cd = _lr[_curi]
+                        text(monoB, "KURSOR %.4f MHz   %s"
+                             % (_start + _curi * _step,
+                                ("%d dBm" % int(_cd)) if _cd is not None else "--"),
+                             48, 132, 30, ICE)
+                        _pd = _lr[_pk]
+                        _pstr = "PIK %.4f MHz   %s" % (_start + _pk * _step,
+                                ("%d dBm" % int(_pd)) if _pd is not None else "--")
+                        text(mono, _pstr, int(_ax - 24 - tw(mono, _pstr, 22)), 138, 22, WARN)
+                    else:
+                        _pd = _lr[_pk] if _pk is not None else None
+                        text(monoB, "PIK %.4f MHz   %s"
+                             % (_start + (_pk if _pk is not None else 0) * _step,
+                                ("%d dBm" % int(_pd)) if _pd is not None else "--"),
+                             48, 132, 30, WARN if _pd is not None else UG)
+
+                # spectrum (112,180,1088,240)
+                draw_rectangle(int(_sx0), int(_sy0), int(_sw), int(_sh), C(6, 12, 10, 255))
+                for _g in range(-140, -39, 20):
+                    _gy = _sy0 + int(_sh * (-40 - _g) / 100.0)
+                    draw_line(int(_sx0), int(_gy), int(_sx0 + _sw), int(_gy), C(120, 230, 170, 20))
+                    text(mono, "%d" % _g, int(_sx0 - tw(mono, "%d" % _g, 22) - 8),
+                         int(_gy - 10), 22, UG)
+                _cellw = _sw / float(_pts) if _pts else _sw
+                if _lr and _pts:
+                    for _ci, _d in enumerate(_lr):
+                        if _d is None: continue
+                        _frac = max(0.0, min(1.0, (-40 - _d) / 100.0))
+                        _bh = int((1.0 - _frac) * _sh)
+                        _cx = _sx0 + _ci * _cellw
+                        _barw = max(1, int(_cellw) - 2)
+                        draw_rectangle(int(_cx + 1), int(_sy0 + _sh - _bh), int(_barw),
+                                       int(_bh), _heat(_d))
+                    if _pk is not None and _lr[_pk] is not None:
+                        _pfrac = max(0.0, min(1.0, (-40 - _lr[_pk]) / 100.0))
+                        _ptx = int(_sx0 + _pk * _cellw + _cellw / 2.0)
+                        _pty = int(_sy0 + _pfrac * _sh) - 6
+                        draw_triangle(Vector2(_ptx - 7, _pty - 10), Vector2(_ptx + 7, _pty - 10),
+                                      Vector2(_ptx, _pty), WARN)
+                        draw_triangle(Vector2(_ptx, _pty), Vector2(_ptx + 7, _pty - 10),
+                                      Vector2(_ptx - 7, _pty - 10), WARN)
+
+                # shared MHz axis (112,424,1088,36)
+                if _pts:
+                    for _idx in (0, (_pts - 1) // 2, _pts - 1):
+                        _cx = _sx0 + _idx * _cellw + _cellw / 2.0
+                        _ls = "%.3f" % (_start + _idx * _step)
+                        text(mono, _ls, int(_cx - tw(mono, _ls, 22) / 2.0), 430, 22, UG)
+
+                # waterfall (112,468,1088,160) newest on top
+                draw_rectangle(int(_wx), int(_wy), int(_ww), int(_wh), C(4, 8, 12, 255))
+                if _rows and _params:
+                    _wps, _wpst, _wpts = _params
+                    _rowh = 2; _maxrows = min(80, _wh // _rowh)
+                    _recent = _rows[-_maxrows:]
+                    _cw = _ww / float(max(1, _wpts))
+                    for _ri, _rowd in enumerate(reversed(_recent)):
+                        _ry = _wy + _ri * _rowh
+                        for _ci, _d in enumerate(_rowd):
+                            draw_rectangle(int(_wx + _ci * _cw), int(_ry),
+                                           max(1, int(_cw) + 1), int(_rowh), _heat(_d))
+
+                # cursor line through both plots
+                if uvk5_scan_cursor >= 0 and _pts:
+                    _ccx = int(_sx0 + _curi * _cellw + _cellw / 2.0)
+                    draw_line(_ccx, int(_sy0), _ccx, int(_sy0 + _sh), ICE)
+                    draw_line(_ccx, int(_wy), _ccx, int(_wy + _wh), ICE)
+                if _stale and _lp:
+                    text(mono, "BRAK NOWEGO POMIARU", 48, int(_wy + _wh + 6), 22, UG)
+
+                text(mono, "[UP/DN] kursor   [P] sledz pik   [ENTER] stroj w VFO   [<-/->] zakladka",
+                     32, 660, 22, UG)
+
+            # ========================== STACJE ==========================
+            elif uvk5_tab == 2:
                 _sts = sorted(bk.uvk5_stations(), key=lambda s: -s.last_mono)
+                _by0, _by1 = 128, 644
                 if not _sts:
                     text(mono, "Brak stacji. APRS RX na 144.800 MHz - czekam na pakiet.",
-                         24, _by0 + 10, 17, GHOST)
-                if _sts:
+                         32, _by0 + 10, 24, UG)
+                else:
                     uvk5_sel = max(0, min(uvk5_sel, len(_sts) - 1))
-                _lw, _row = 600, 32
+                _lw, _row = 600, 36
                 _nshow = min(len(_sts), max(0, (_by1 - _by0) // _row))
                 for _i in range(_nshow):
                     _s = _sts[_i]; _yy = _by0 + _i * _row
                     if _i == uvk5_sel:
-                        draw_rectangle(8, int(_yy - 3), _lw, _row, C(120, 230, 170, 30))
-                        draw_rectangle(8, int(_yy - 3), 3, _row, AG)
+                        draw_rectangle(32, int(_yy - 4), _lw, _row, C(120, 230, 170, 30))
+                        draw_rectangle(32, int(_yy - 4), 4, _row, AG)
                     _pin = "o" if _s.has_position else ("~" if _s.approximate else "-")
                     text(mono, "%-9.9s %4dp %s %5ds" % (str(_s.call), _s.count, _pin,
-                         int(_now_m - _s.last_mono)), 20, _yy, 18,
+                         int(_now_m - _s.last_mono)), 44, int(_yy), 24,
                          AG if _i == uvk5_sel else C(200, 255, 230, 210))
                 if _sts and 0 <= uvk5_sel < len(_sts):
-                    _s = _sts[uvk5_sel]; _dx = 648
-                    draw_line(_dx - 16, _by0, _dx - 16, _by1, C(120, 230, 170, 40))
-                    gtext(dispB, str(_s.call), _dx, _by0 - 6, 34, AG, 1)
-                    _yy = _by0 + 48
+                    _s = _sts[uvk5_sel]; _dx = 680
+                    draw_line(_dx - 20, int(_by0), _dx - 20, int(_by1), C(120, 230, 170, 40))
+                    gtext(dispB, str(_s.call), _dx, _by0, 28, AG, 1)
+                    _yy = _by0 + 56
                     if _s.has_position:
-                        text(mono, "%.5f, %.5f" % (_s.lat, _s.lon), _dx, _yy, 18, C(200, 255, 230, 220)); _yy += 30
+                        text(mono, "%.5f, %.5f" % (_s.lat, _s.lon), _dx, int(_yy), 24, C(200, 255, 230, 220)); _yy += 36
                     elif _s.approximate:
-                        text(mono, "pozycja przyblizona", _dx, _yy, 18, WARN); _yy += 30
+                        text(mono, "pozycja przyblizona", _dx, int(_yy), 24, WARN); _yy += 36
                     else:
-                        text(mono, "bez pozycji (status/wiadomosc)", _dx, _yy, 16, GHOST); _yy += 30
+                        text(mono, "bez pozycji (status/wiadomosc)", _dx, int(_yy), 24, UG); _yy += 36
                     if _s.course is not None and _s.speed_kn is not None:
                         text(mono, "kurs %03d   %.0f kn (%.0f km/h)" % (_s.course, _s.speed_kn,
-                             _s.speed_kn * 1.852), _dx, _yy, 16, C(200, 255, 230, 200)); _yy += 28
+                             _s.speed_kn * 1.852), _dx, int(_yy), 24, C(200, 255, 230, 200)); _yy += 34
                     if _s.symbol:
-                        text(mono, "symbol %s   typ %s" % (_s.symbol, _s.kind), _dx, _yy, 16, GHOST); _yy += 28
+                        text(mono, "symbol %s   typ %s" % (_s.symbol, _s.kind), _dx, int(_yy), 24, UG); _yy += 34
                     if _s.comment:
-                        text(mono, str(_s.comment)[:52], _dx, _yy, 16, C(200, 255, 230, 200)); _yy += 28
+                        text(mono, str(_s.comment)[:52], _dx, int(_yy), 24, C(200, 255, 230, 200)); _yy += 34
                     text(mono, "pakietow: %d   %ds temu" % (_s.count, int(_now_m - _s.last_mono)),
-                         _dx, _yy, 16, GHOST)
-            elif uvk5_tab == 1:                    # WIADOMOSCI
+                         _dx, int(_yy), 24, UG)
+                text(mono, "[UP/DN] wybor   [A] APRS wl/wyl   [<-/->] zakladka   [ESC] mapa",
+                     32, 660, 22, UG)
+
+            # ======================== WIADOMOSCI ========================
+            else:
                 _msgs = _um.messages() if _um else []
+                _by0, _by1 = 128, 644
+                _total = len(_msgs)
+                if uvk5_msg_scroll > 0 and _total > uvk5_msg_count:
+                    uvk5_msg_scroll += (_total - uvk5_msg_count)   # new packet must not move read text
+                uvk5_msg_count = _total
                 if not _msgs:
                     text(mono, "Brak odebranych wiadomosci/biuletynow (to co slychac w eterze, RX).",
-                         24, _by0 + 10, 17, GHOST)
-                _row = 28; _maxn = max(1, (_by1 - _by0) // _row)
+                         32, _by0 + 10, 24, UG)
+                _row = 32; _maxn = max(1, (_by1 - _by0) // _row)
                 _view = list(reversed(_msgs))      # newest first
                 uvk5_msg_scroll = max(0, min(uvk5_msg_scroll, max(0, len(_view) - 1)))
                 _view = _view[uvk5_msg_scroll:uvk5_msg_scroll + _maxn]
                 for _i, _m in enumerate(_view):
                     _mono, _src, _k, _txt = _m; _yy = _by0 + _i * _row
                     _kc = ICE if _k == "message" else C(200, 220, 120, 255)
-                    text(mono, "%-9.9s" % str(_src), 20, _yy, 16, _kc)
+                    text(mono, "%-9.9s" % str(_src), 32, int(_yy), 24, _kc)
                     _ts = "%ds" % int(_now_m - _mono)
-                    text(mono, _ts, W - 24 - tw(mono, _ts, 14), _yy, 14, GHOST)
-                    text(mono, str(_txt)[:92], 170, _yy, 16, C(200, 255, 230, 210))
-            else:                                  # SKANER / waterfall
-                _params, _rows = _um.sweeps() if _um else (None, [])
-                if not _rows or not _params:
-                    text(mono, "Skaner 144.0-145.6 MHz (sweep)... zbieram probki.",
-                         24, _by0 + 10, 17, GHOST)
-                else:
-                    _start, _step, _pts = _params
-                    _pw = (W - 24) / float(max(1, _pts))
-                    _axis_h = 22
-                    _rh = max(2.0, (_by1 - _by0 - _axis_h) / float(max(1, len(_rows))))
-                    for _ri, _rowd in enumerate(_rows):
-                        _yy = _by0 + _axis_h + _ri * _rh
-                        for _ci, _dbm in enumerate(_rowd):
-                            if _dbm is None: continue
-                            _v = max(0.0, min(1.0, (_dbm + 150) / 110.0))
-                            if _v < 0.6:
-                                _col = C(int(30 + _v * 70), int(70 + _v * 180), int(110 + _v * 120), 255)
-                            else:
-                                _col = C(int(200 + _v * 55), int(230 - _v * 150), 50, 255)
-                            draw_rectangle(int(12 + _ci * _pw), int(_yy), max(1, int(_pw) + 1),
-                                           int(_rh) + 1, _col)
-                    for _fx in (0.0, 0.25, 0.5, 0.75, 1.0):
-                        _f = _start + _fx * (_step * _pts)
-                        _px = int(12 + _fx * (W - 24))
-                        text(mono, "%.2f" % _f, min(W - 60, max(12, _px - 24)), _by0, 14, GHOST)
+                    text(mono, _ts, int(1248 - tw(mono, _ts, 22)), int(_yy), 22, UG)
+                    text(mono, str(_txt)[:92], 220, int(_yy), 24, C(200, 255, 230, 210))
+                text(mono, "[UP/DN] przewin   [A] APRS wl/wyl   [<-/->] zakladka   [ESC] mapa",
+                     32, 660, 22, UG)
 
         if prox_screen:
             PST = ("UNKNOWN", "WEAK", "NEAR", "CLOSE", "VERY CLOSE", "LOST")
