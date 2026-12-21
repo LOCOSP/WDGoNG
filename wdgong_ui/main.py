@@ -979,6 +979,10 @@ def main():
         loot_screen = True
     if os.environ.get("WDGO_PROX"):          # test hook: open proximity radar
         prox_screen = True
+    if os.environ.get("WDGO_UVK5"):          # test hook: open UV-K5 radio screen (value = initial tab)
+        bk._mgr("uvk5"); bk.host_action("_uvk5", None); uvk5_screen = True
+        try: uvk5_tab = max(0, min(2, int(os.environ["WDGO_UVK5"])))
+        except Exception: uvk5_tab = 0
     if os.environ.get("WDGO_CLUSTER"):       # test hook: select first cluster
         cluster_sel = 0
     if os.environ.get("WDGO_CLUSTER_SIM"):   # demo/test hook: open fleet screen + sim
@@ -6432,7 +6436,7 @@ def main():
             _tx = 12
             for _i, _tn in enumerate(_tabs):
                 _on = (_i == uvk5_tab)
-                _tbw = tw(mono, _tn, 14) + 18
+                _tbw = int(tw(mono, _tn, 14)) + 18
                 draw_rectangle(_tx, 50, _tbw, 22, C(120, 230, 170, 45) if _on else C(20, 30, 26, 180))
                 if _on: draw_rectangle(_tx, 70, _tbw, 2, AG)
                 text(mono, _tn, _tx + 9, 54, 14, AG if _on else GHOST)
