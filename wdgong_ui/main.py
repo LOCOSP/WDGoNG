@@ -6611,7 +6611,7 @@ def main():
                 _rssi = _ust.get("rssi"); _age = _ust.get("rssi_age")
                 _live = (_conn and isinstance(_rssi, (int, float))
                          and (_age is None or _age <= 0.8))
-                _rtxt = ("%d dBm" % int(_rssi)) if _live else "— dBm"
+                _rtxt = ("%d dBm" % int(_rssi)) if _live else "-- dBm"
                 text(monoB, _rtxt, int(824 - 24 - tw(monoB, _rtxt, 40)), 420, 40,
                      AG if _live else UG)
                 _bx, _by = 56, 504
@@ -6656,7 +6656,7 @@ def main():
                     if _psel:
                         draw_rectangle_lines_ex(Rectangle(848, _py - 6, 392, 64), 2, ICE)
                     _tuned = (_curf is not None and abs(_curf - _mhz) < 1e-4)
-                    text(dispB, ("● " if _tuned else "") + str(_lbl), 864, int(_py), 26,
+                    text(dispB, ("> " if _tuned else "") + str(_lbl), 864, int(_py), 26,
                          HI if _psel else C(200, 255, 230, 220))
                     text(mono, "%g MHz" % _mhz, 864, int(_py + 34), 24, UG)
                     _py += 72
