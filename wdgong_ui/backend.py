@@ -3942,6 +3942,9 @@ class Backend:
             m.stop()
             self._term("[UVK5] odłączone", "raw")
 
+    def uvk5(self):
+        return self._mgrs.get("uvk5")
+
     def uvk5_on(self) -> bool:
         m = self._mgrs.get("uvk5")
         return bool(m and getattr(m, "connected", False))

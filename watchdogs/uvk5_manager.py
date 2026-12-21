@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from queue import Queue, Empty
 from typing import Callable, Optional
@@ -127,6 +128,9 @@ class UVK5Manager:
         self._dev = ""
         self._events: Queue = Queue(maxsize=512)
         self._stations: dict = {}
+        self._messages = deque(maxlen=80)      # (mono, source, kind, text) msg/status/bulletin
+        self._sweeps = deque(maxlen=48)        # waterfall rows: list[dbm|None], newest last
+        self._scan = None                      # (start_mhz, step_mhz, points) when want == 'scan'
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -218,6 +222,14 @@ class UVK5Manager:
     def request_aprs(self, on: bool):
         self._set_want("aprs" if on else "idle")
 
+    def request_scan(self, start_mhz: float, step_mhz: float, points: int = 64):
+        """Repeated spectrum sweep (0x0704) for a waterfall. Mutually exclusive
+        with APRS, so this leaves APRS first. The 'S' image has the analyser."""
+        self._scan = (start_mhz, step_mhz, max(1, min(64, points)))
+        with self._lock:
+            self._sweeps.clear()
+        self._set_want("scan")
+
     def _set_want(self, want: str):
         if want != self._want:
             self._want = want
@@ -243,6 +255,19 @@ class UVK5Manager:
     def stations(self) -> list:
         with self._lock:
             return list(self._stations.values())
+
+    def messages(self) -> list:
+        """Recent message / status / bulletin packets heard (RX-only), newest
+        last: [(mono, source, kind, text), ...]."""
+        with self._lock:
+            return list(self._messages)
+
+    def sweeps(self):
+        """(scan_params, rows) for the waterfall. scan_params = (start_mhz,
+        step_mhz, points) or None; rows = list of per-point dBm (None = no read),
+        oldest first."""
+        with self._lock:
+            return self._scan, [list(r) for r in self._sweeps]
 
     def prune_stale(self):
         now = time.monotonic()
@@ -301,7 +326,12 @@ class UVK5Manager:
             elif kind == "APRSTX":
                 pass                          # RX-only host: ignore TX echoes
             elif kind == "SWEEP":
-                self._emit("sweep", P.parse_sweep(r))
+                samples = P.parse_sweep(r)
+                with self._lock:
+                    self._sweeps.append([dbm for _f, dbm in samples])
+                self._last_issue = 0.0            # allow the next sweep right away
+                self._busy_step = 0
+                self._emit("sweep", samples)
             elif kind == "TUNE":
                 self._emit("tune", int(r[2]))
             elif kind == "ERR":
@@ -332,6 +362,9 @@ class UVK5Manager:
         if rep is None:
             return
         self._emit("aprs", rep)
+        if rep.kind in ("message", "status") and rep.comment:
+            with self._lock:
+                self._messages.append((time.monotonic(), rep.source, rep.kind, rep.comment))
         if rep.lossy_source or not rep.source:
             return                              # '?' substitution: count nowhere
         now = time.monotonic()
@@ -378,6 +411,11 @@ class UVK5Manager:
         elif want == "stream":
             if not self._confirmed_stream:       # stream is not gated by the window
                 self._issue(P.f_stream(self._want_mask, self._want_period))
+        elif want == "scan" and self._scan is not None:
+            if now < self._prog_until:           # sweep is refused during the window
+                return
+            start, step, points = self._scan
+            self._issue(P.f_sweep(start, step, points))
         elif want == "idle":
             if self._confirmed_stream:
                 self._issue(P.f_stream_off())
