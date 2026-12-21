@@ -154,6 +154,8 @@ class UVK5Manager:
         self.last_rssi: Optional[int] = None
         self.last_rssi_mono = 0.0
         self.radio_mode = ""        # vfo/mr/scan/menu/fm/spec/aprs (from K5,STATE)
+        self.radio_freq = None      # MHz the receiver is actually on (from K5,RSSI)
+        self.radio_freq_mono = 0.0
         self.last_err = ""
 
         self._prog_until = 0.0
@@ -221,6 +223,8 @@ class UVK5Manager:
                 pass
         self._port = None
         self.connected = False
+        self.radio_freq = None
+        self.last_rssi = None
 
     # --- requested state (called from the game/UI) -----------------------
 
@@ -332,6 +336,9 @@ class UVK5Manager:
                 "variant": self.variant, "want": self._want,
                 "aprs": self._confirmed_aprs, "rssi": self.last_rssi,
                 "rssi_age": age, "radio_mode": self.radio_mode,
+                "radio_freq": self.radio_freq,
+                "radio_freq_age": ((time.monotonic() - self.radio_freq_mono)
+                                   if self.radio_freq is not None else None),
                 "vfo": self.vfo_freq(),
                 "vfo_mod": self._vfo[1] if self._vfo else None,
                 "vfo_bw": self._vfo[2] if self._vfo else None,
@@ -366,6 +373,11 @@ class UVK5Manager:
             if kind == "RSSI":
                 self.last_rssi = int(r[3])
                 self.last_rssi_mono = time.monotonic()
+                # r[2] is the receiver's CURRENT frequency (10 Hz units). Track it so
+                # the game can mirror what the radio is on - including a tune the user
+                # made on the radio itself (a keypress hands RX back to the operator).
+                self.radio_freq = P.mhz(int(r[2]))
+                self.radio_freq_mono = time.monotonic()
                 self._emit("rssi", (int(r[2]), int(r[3]), int(r[4])))
             elif kind == "STATE":
                 self.radio_mode = r[3] if len(r) > 3 else ""

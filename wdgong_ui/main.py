@@ -824,6 +824,7 @@ def main():
     uvk5_peak_t = 0.0        # S-meter: czas ostatniej aktualizacji szczytu
     uvk5_scan_seq = -1       # SKANER: ostatni seq sweepu (wykrycie swiezego pomiaru)
     uvk5_scan_seq_t = 0.0    # SKANER: czas ostatniego nowego sweepu
+    uvk5_last_key_t = 0.0    # VFO: czas ostatniego klawisza (idle-adopt freq z radia)
     cluster_screen = False   # Cluster-core (node fleet) screen
     fleet_sel = 0            # selected row in the fleet health table (for manual channel pins)
     cluster_overlay = None   # fleet-screen modal: None | "release" | "export" (QR of the fleet key)
@@ -1993,6 +1994,21 @@ def main():
         if prox_screen and not _radio_top and is_key_pressed(KEY_O): bk.prox_toggle()
         if uvk5_screen and not _radio_top:
             _um = bk.uvk5()
+            _uk_now = time.monotonic()
+            if any(is_key_pressed(_k) for _k in (KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT,
+                                                 KEY_ENTER, KEY_A, KEY_K, KEY_M, KEY_B, KEY_P)):
+                uvk5_last_key_t = _uk_now
+            # Mirror a tune made ON THE RADIO: when the operator turns the knob the
+            # stream reports a new freq (a keypress hands RX back to them). Adopt it
+            # into the game's working value, but only once the user is not actively
+            # tuning from the game - so game-side stepping stays instant.
+            if uvk5_tab == 0 and not uvk5_edit and not uvk5_preset_focus and _um:
+                _st = _um.status()
+                _rf = _st.get("radio_freq"); _rfa = _st.get("radio_freq_age")
+                if (_rf and _rfa is not None and _rfa < 1.0
+                        and (_uk_now - uvk5_last_key_t) > 1.0
+                        and abs(_rf - uvk5_vfo_mhz) > 5e-4):
+                    uvk5_vfo_mhz = _rf
             # Tabs: 0=VFO 1=SKANER 2=STACJE 3=WIADOMOSCI. One mode-request per switch
             # (never per frame). While editing VFO digits, <-/-> pick the digit instead.
             _in_edit = (uvk5_tab == 0 and uvk5_edit)
@@ -6542,6 +6558,14 @@ def main():
                 if _mod == "fm": return "NFM" if _bw == "narrow" else "FM"
                 return str(_mod).upper()
 
+            def _hintbar(_s):
+                # shrink the key legend to fit the screen width (it overflowed on
+                # the uConsole panel and could not scroll). Fits any resolution.
+                _wmax = W - 64
+                _w = tw(mono, _s, 22)
+                _sz = 22 if _w <= _wmax else max(14, int(22.0 * _wmax / _w))
+                text(mono, _s, 32, 660, _sz, UG)
+
             # background + faint vertical grid in the content area
             draw_rectangle(0, 0, int(W), int(H), C(4, 10, 8, 255))
             for _gx in range(0, int(W), 64):
@@ -6639,8 +6663,13 @@ def main():
                     _lx = _bx + _seg * (_segw + _gap)
                     _ls = "%d" % _dbm
                     text(mono, _ls, int(_lx - tw(mono, _ls, 22) / 2.0), 548, 22, UG)
+                # live readback: what the RADIO itself reports (freq + mode). Updates
+                # the instant the operator retunes on the radio, not only from the game.
                 _rm = str(_ust.get("radio_mode") or "idle").upper()
-                text(mono, "STATE %s     SQL %s" % (_rm, "OTWARTY" if _live else "ZAMKNIETY"),
+                _rrf = _ust.get("radio_freq")
+                _rrfs = ("%.4f MHz" % _rrf) if (_conn and _rrf) else "----.---- MHz"
+                text(mono, "RADIO %s   STATE %s   SQL %s"
+                     % (_rrfs, _rm, "OTWARTY" if _live else "ZAMKNIETY"),
                      48, 596, 22, UG)
 
                 # PRESETY (840,128,408,516)
@@ -6666,7 +6695,7 @@ def main():
                          ("[UP/DN] wybor   [ENTER] zastosuj   [P]/[ESC] zamknij liste"
                           if uvk5_preset_focus else
                           "[UP/DN] krok %g kHz   [K] krok   [ENTER] edycja   [P] presety   [<-/->] zakladka   [ESC] mapa" % uvk5_step_khz))
-                text(mono, _hint, 32, 660, 22, UG)
+                _hintbar(_hint)
 
             # ========================== SKANER ==========================
             elif uvk5_tab == 1:
@@ -6764,8 +6793,7 @@ def main():
                 if _stale and _lp:
                     text(mono, "BRAK NOWEGO POMIARU", 48, int(_wy + _wh + 6), 22, UG)
 
-                text(mono, "[UP/DN] kursor   [P] sledz pik   [ENTER] stroj w VFO   [<-/->] zakladka",
-                     32, 660, 22, UG)
+                _hintbar("[UP/DN] kursor   [P] sledz pik   [ENTER] stroj w VFO   [<-/->] zakladka   [ESC] mapa")
 
             # ========================== STACJE ==========================
             elif uvk5_tab == 2:
@@ -6807,8 +6835,7 @@ def main():
                         text(mono, str(_s.comment)[:52], _dx, int(_yy), 24, C(200, 255, 230, 200)); _yy += 34
                     text(mono, "pakietow: %d   %ds temu" % (_s.count, int(_now_m - _s.last_mono)),
                          _dx, int(_yy), 24, UG)
-                text(mono, "[UP/DN] wybor   [A] APRS wl/wyl   [<-/->] zakladka   [ESC] mapa",
-                     32, 660, 22, UG)
+                _hintbar("[UP/DN] wybor   [A] APRS wl/wyl   [<-/->] zakladka   [ESC] mapa")
 
             # ======================== WIADOMOSCI ========================
             else:
@@ -6832,8 +6859,7 @@ def main():
                     _ts = "%ds" % int(_now_m - _mono)
                     text(mono, _ts, int(1248 - tw(mono, _ts, 22)), int(_yy), 22, UG)
                     text(mono, str(_txt)[:92], 220, int(_yy), 24, C(200, 255, 230, 210))
-                text(mono, "[UP/DN] przewin   [A] APRS wl/wyl   [<-/->] zakladka   [ESC] mapa",
-                     32, 660, 22, UG)
+                _hintbar("[UP/DN] przewin   [A] APRS wl/wyl   [<-/->] zakladka   [ESC] mapa")
 
         if prox_screen:
             PST = ("UNKNOWN", "WEAK", "NEAR", "CLOSE", "VERY CLOSE", "LOST")
