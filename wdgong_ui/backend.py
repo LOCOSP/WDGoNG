@@ -3901,31 +3901,40 @@ class Backend:
 
     def _uvk5_connect(self, m) -> None:
         try:
-            from watchdogs.serial_manager import detect_esp32_port
-            esp = detect_esp32_port() or ""
-        except Exception:
-            esp = ""
-        try:
-            found = m.detect(exclude=(esp,))
+            # Exclude the ESP32 from the hello-probe: both the live port the game
+            # already holds AND the autodetect guess. The UV-K5 cable is a CH340,
+            # which shares a VID:PID with ESP32 boards, so never probe a port that
+            # is the confirmed ESP32.
+            exclude = set()
+            try:
+                from watchdogs.serial_manager import detect_esp32_port
+                g = detect_esp32_port()
+                if g:
+                    exclude.add(g)
+            except Exception:
+                pass
+            live = getattr(getattr(self, "serial", None), "device", "")
+            if live:
+                exclude.add(live)
+            found = m.detect(exclude=tuple(exclude))
+            if not found:
+                self._term("[UVK5] radia nie znaleziono (wepnij kabel UV-K5)", "warn")
+                return
+            if len(found) > 1:
+                self._term("[UVK5] kilku kandydatów: %s - zostaw tylko UV-K5"
+                           % ", ".join(d for d, _ in found), "warn")
+                return
+            dev, ver = found[0]
+            if m.connect(dev):
+                self._term("[UVK5] %s @ %s - APRS RX" % (ver, dev), "raw")
+                if not m.has_aprs():
+                    self._term("[UVK5] obraz %s bez APRS - tylko RSSI" % m.variant, "warn")
+                else:
+                    m.request_aprs(True)
+            else:
+                self._term("[UVK5] brak hello na %s" % dev, "warn")
         except Exception as exc:
             self._term("[UVK5] detekcja nie powiodła się: %s" % exc, "warn")
-            return
-        if not found:
-            self._term("[UVK5] radia nie znaleziono (wepnij kabel UV-K5)", "warn")
-            return
-        if len(found) > 1:
-            self._term("[UVK5] kilku kandydatów: %s - zostaw tylko UV-K5"
-                       % ", ".join(d for d, _ in found), "warn")
-            return
-        dev, ver = found[0]
-        if m.connect(dev):
-            self._term("[UVK5] %s @ %s - APRS RX" % (ver, dev), "raw")
-            if not m.has_aprs():
-                self._term("[UVK5] obraz %s bez APRS - tylko RSSI" % m.variant, "warn")
-            else:
-                m.request_aprs(True)
-        else:
-            self._term("[UVK5] brak hello na %s" % dev, "warn")
 
     def _act_uvk5_off(self) -> None:
         m = self._mgrs.get("uvk5")

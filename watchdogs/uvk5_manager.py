@@ -150,6 +150,14 @@ class UVK5Manager:
         self._confirmed_stream = False
         self._last_issue = 0.0
 
+    # --- detection (thin instance wrappers over the module helpers) -------
+
+    def probe(self, dev: str) -> Optional[str]:
+        return probe(dev, transport_factory=self._tf)
+
+    def detect(self, exclude: tuple = ()) -> list:
+        return detect(exclude=exclude, transport_factory=self._tf)
+
     # --- lifecycle --------------------------------------------------------
 
     def connect(self, dev: str) -> bool:
