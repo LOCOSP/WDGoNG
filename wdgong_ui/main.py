@@ -143,6 +143,7 @@ if _ROOT not in sys.path:
 # pre-splash frame — its heavy managers import (serial/gps/network/loot + numpy)
 # is a big chunk of cold-start time, so we draw "INITIALIZING" first, then import.
 from watchdogs import channel_plan as chplan   # passive multi-card monitor channel plan (pure math, no radio)
+from watchdogs import aprs as aprsmod   # APRS TNC2 frame builder/validator — compose PREVIEW only, never transmits
 import wdgo_extras   # EXTRAS platform — pure stdlib, no raylib (see docs/EXTRAS_spec.md)
 import wdgo_extras_hub   # EXTRAS hub client (signed index, checksum-verified installs)
 
@@ -825,6 +826,21 @@ def main():
     uvk5_scan_seq = -1       # SKANER: ostatni seq sweepu (wykrycie swiezego pomiaru)
     uvk5_scan_seq_t = 0.0    # SKANER: czas ostatniego nowego sweepu
     uvk5_last_key_t = 0.0    # VFO: czas ostatniego klawisza (idle-adopt freq z radia)
+    # --- APRS compose (WIADOMOSCI > [N]): editor nakladany na liste RX. BUDUJE i POKAZUJE
+    # ramke (aprsmod.build_frame/frame_status) — ZERO nadawania, przycisk WYSLIJ zablokowany. ---
+    uvk5_compose = False     # edytor APRS otwarty (nakladka na obszar tresci y128-644)
+    uvk5_c_type = "message"  # typ ramki: message / bulletin / status
+    uvk5_c_mycall = ""       # nadawca MYCALL+SSID (pusty -> podglad pokazuje [MYCALL])
+    uvk5_c_dest = ""         # odbiorca (tylko message)
+    uvk5_c_bulletin = "0"    # numer biuletynu 0-9 (tylko bulletin)
+    uvk5_c_text_msg = ""     # tresc osobno na typ, by przelaczanie nie gubilo tekstu
+    uvk5_c_text_bln = ""
+    uvk5_c_text_sts = ""
+    uvk5_c_field = 0         # fokus: 0=Typ 1=Nadawca 2=Adres 3=Tresc
+    uvk5_c_cursor = 0        # pozycja kursora w aktywnym polu tekstowym
+    uvk5_c_err = ""          # krotki komunikat bledu przy etykiecie aktywnego pola
+    uvk5_c_err_t = 0.0       # czas pokazania bledu (zanik po ~1.5s)
+    uvk5_c_started = False   # czy istnieje szkic ([N] = "Wznow szkic" vs "Nowa")
     cluster_screen = False   # Cluster-core (node fleet) screen
     fleet_sel = 0            # selected row in the fleet health table (for manual channel pins)
     cluster_overlay = None   # fleet-screen modal: None | "release" | "export" (QR of the fleet key)
@@ -1004,6 +1020,8 @@ def main():
             if uvk5_tab == 0:   _um0.request_vfo(uvk5_vfo_mhz, uvk5_vfo_mod, uvk5_vfo_bw)
             elif uvk5_tab == 1: _um0.request_scan(144.0, 0.025, 64)
             else:               _um0.request_aprs(True)
+        if os.environ.get("WDGO_UVK5_COMPOSE") and uvk5_tab == 3:  # test hook: open APRS compose form
+            uvk5_compose = True; uvk5_c_started = True
     if os.environ.get("WDGO_CLUSTER"):       # test hook: select first cluster
         cluster_sel = 0
     if os.environ.get("WDGO_CLUSTER_SIM"):   # demo/test hook: open fleet screen + sim
@@ -2012,7 +2030,7 @@ def main():
             # Tabs: 0=VFO 1=SKANER 2=STACJE 3=WIADOMOSCI. One mode-request per switch
             # (never per frame). While editing VFO digits, <-/-> pick the digit instead.
             _in_edit = (uvk5_tab == 0 and uvk5_edit)
-            if (not _in_edit) and (is_key_pressed(KEY_RIGHT) or is_key_pressed(KEY_LEFT)):
+            if (not _in_edit) and (not uvk5_compose) and (is_key_pressed(KEY_RIGHT) or is_key_pressed(KEY_LEFT)):
                 uvk5_tab = (uvk5_tab + (1 if is_key_pressed(KEY_RIGHT) else -1)) % 4
                 uvk5_edit = False; uvk5_preset_focus = False
                 if _um:
@@ -2020,7 +2038,7 @@ def main():
                     elif uvk5_tab == 1: _um.request_scan(144.0, 0.025, 64)   # 2m sweep
                     else:               _um.request_aprs(True)               # APRS RX
             # [A] toggles APRS RX only where it makes sense (stations / messages)
-            if is_key_pressed(KEY_A) and _um and uvk5_tab in (2, 3):
+            if is_key_pressed(KEY_A) and _um and uvk5_tab in (2, 3) and not uvk5_compose:
                 _um.request_aprs(not bool(_um.status().get("aprs")))
             if uvk5_tab == 0:                               # --- VFO ---
                 if uvk5_edit:
@@ -2095,8 +2113,106 @@ def main():
                 if is_key_pressed(KEY_DOWN): uvk5_sel = min(max(0, _nst - 1), uvk5_sel + 1)
                 if is_key_pressed(KEY_UP):   uvk5_sel = max(0, uvk5_sel - 1)
             else:                                           # --- WIADOMOSCI ---
-                if is_key_pressed(KEY_DOWN): uvk5_msg_scroll += 1
-                if is_key_pressed(KEY_UP):   uvk5_msg_scroll = max(0, uvk5_msg_scroll - 1)
+                if uvk5_compose:
+                    # APRS editor OWNS the keys: tab-switch is already blocked above.
+                    # Only builds + previews a frame — NOTHING here transmits or queues.
+                    _CALL_OK = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+                    _ctypes = ("message", "bulletin", "status")
+                    _seq = [0, 1, 2, 3] if uvk5_c_type != "status" else [0, 1, 3]
+
+                    def _edit_str(val, cur, kind, limit, bad=""):
+                        # Process this frame's text input for one field. Returns
+                        # (val, cur, err). Rejects ONLY the offending input and keeps
+                        # text+cursor; sets a short WARN reason on reject.
+                        err = ""
+                        c = get_char_pressed()
+                        while c > 0:
+                            ch = chr(c)
+                            if kind == "call":
+                                u = ch.upper()
+                                if u in _CALL_OK:
+                                    if len(val) >= limit: err = "Limit znaku"
+                                    else: val = val[:cur] + u + val[cur:]; cur += 1
+                                else:
+                                    err = "Uzyj A-Z 0-9 -"
+                            else:   # content: printable ASCII, no reserved bytes
+                                if not (0x20 <= ord(ch) <= 0x7E) or ch in bad:
+                                    err = "Uzyj ASCII"
+                                elif len(val) >= limit:
+                                    err = "Limit %d znakow" % limit
+                                else:
+                                    val = val[:cur] + ch + val[cur:]; cur += 1
+                            c = get_char_pressed()
+                        if is_key_pressed(KEY_LEFT):  cur = max(0, cur - 1)
+                        if is_key_pressed(KEY_RIGHT): cur = min(len(val), cur + 1)
+                        if is_key_pressed(KEY_HOME):  cur = 0
+                        if is_key_pressed(KEY_END):   cur = len(val)
+                        if is_key_pressed(KEY_BACKSPACE) and cur > 0:
+                            val = val[:cur - 1] + val[cur:]; cur -= 1
+                        if is_key_pressed(KEY_DELETE) and cur < len(val):
+                            val = val[:cur] + val[cur + 1:]
+                        cur = max(0, min(cur, len(val)))
+                        return val, cur, err
+
+                    # --- field navigation (Tab/Shift+Tab, Up/Down, Enter) ---
+                    _shift = is_key_down(KEY_LEFT_SHIFT) or is_key_down(KEY_RIGHT_SHIFT)
+                    _nav = 0
+                    if is_key_pressed(KEY_TAB):   _nav = -1 if _shift else 1
+                    if is_key_pressed(KEY_DOWN):  _nav = 1
+                    if is_key_pressed(KEY_UP):    _nav = -1
+                    if is_key_pressed(KEY_ENTER): _nav = 1
+                    _e = ""
+                    if _nav:
+                        try: _fi = _seq.index(uvk5_c_field)
+                        except ValueError: _fi = 0
+                        uvk5_c_field = _seq[(_fi + _nav) % len(_seq)]
+                        if uvk5_c_field == 1:
+                            uvk5_c_cursor = len(uvk5_c_mycall)
+                        elif uvk5_c_field == 2 and uvk5_c_type == "message":
+                            uvk5_c_cursor = len(uvk5_c_dest)
+                        elif uvk5_c_field == 3:
+                            uvk5_c_cursor = len(uvk5_c_text_msg if uvk5_c_type == "message"
+                                                else uvk5_c_text_bln if uvk5_c_type == "bulletin"
+                                                else uvk5_c_text_sts)
+                        else:
+                            uvk5_c_cursor = 0
+                    elif uvk5_c_field == 0:                 # Typ selector: <-/-> cykl
+                        if is_key_pressed(KEY_RIGHT) or is_key_pressed(KEY_LEFT):
+                            _d = 1 if is_key_pressed(KEY_RIGHT) else -1
+                            uvk5_c_type = _ctypes[(_ctypes.index(uvk5_c_type) + _d) % 3]
+                    elif uvk5_c_field == 1:                 # Nadawca (MYCALL)
+                        uvk5_c_mycall, uvk5_c_cursor, _e = _edit_str(uvk5_c_mycall, uvk5_c_cursor, "call", 9)
+                    elif uvk5_c_field == 2:
+                        if uvk5_c_type == "bulletin":       # numer biuletynu 0-9
+                            c = get_char_pressed()
+                            while c > 0:
+                                if chr(c).isdigit(): uvk5_c_bulletin = chr(c); uvk5_c_cursor = 1
+                                else: _e = "Uzyj 0-9"
+                                c = get_char_pressed()
+                            if is_key_pressed(KEY_BACKSPACE): uvk5_c_bulletin = "0"
+                        else:                               # odbiorca (message)
+                            uvk5_c_dest, uvk5_c_cursor, _e = _edit_str(uvk5_c_dest, uvk5_c_cursor, "call", 9)
+                    else:                                   # Tresc (per typ)
+                        _bad = "|~" + ("{" if uvk5_c_type == "message" else "")
+                        if uvk5_c_type == "message":
+                            uvk5_c_text_msg, uvk5_c_cursor, _e = _edit_str(uvk5_c_text_msg, uvk5_c_cursor, "content", 67, _bad)
+                        elif uvk5_c_type == "bulletin":
+                            uvk5_c_text_bln, uvk5_c_cursor, _e = _edit_str(uvk5_c_text_bln, uvk5_c_cursor, "content", 67, _bad)
+                        else:
+                            uvk5_c_text_sts, uvk5_c_cursor, _e = _edit_str(uvk5_c_text_sts, uvk5_c_cursor, "content", 62, _bad)
+                    if _e:
+                        uvk5_c_err = _e; uvk5_c_err_t = _uk_now
+                else:
+                    if is_key_pressed(KEY_DOWN): uvk5_msg_scroll += 1
+                    if is_key_pressed(KEY_UP):   uvk5_msg_scroll = max(0, uvk5_msg_scroll - 1)
+                    if is_key_pressed(KEY_N):    # open the APRS editor in place of the RX list
+                        uvk5_compose = True
+                        if not uvk5_c_started:   # brand-new draft: focus the recipient so a
+                            uvk5_c_started = True  # missing MYCALL never blocks getting started
+                            uvk5_c_field = 3 if uvk5_c_type == "status" else 2
+                            uvk5_c_cursor = 0
+                        while get_char_pressed() > 0:   # drain so this 'n' never enters a field
+                            pass
         if cluster_screen and not confirming and not _radio_top:      # cluster fleet screen
             _fn = bk.cluster_nodes()
             if cluster_overlay == "release":        # confirm: release node / whole fleet
@@ -2596,9 +2712,11 @@ def main():
             elif prox_screen:
                 prox_screen = False
             elif uvk5_screen:
-                # ESC backs out of sub-states first (edit / preset list), then the
-                # screen itself. Closing does NOT change the radio mode.
-                if uvk5_edit:
+                # ESC backs out of sub-states first (compose editor / edit / preset
+                # list), then the screen itself. Closing does NOT change the radio mode.
+                if uvk5_compose:
+                    uvk5_compose = False   # save the draft (state persists), back to RX list
+                elif uvk5_edit:
                     uvk5_edit = False
                 elif uvk5_preset_focus:
                     uvk5_preset_focus = False
@@ -6838,7 +6956,7 @@ def main():
                 _hintbar("[UP/DN] wybor   [A] APRS wl/wyl   [<-/->] zakladka   [ESC] mapa")
 
             # ======================== WIADOMOSCI ========================
-            else:
+            elif not uvk5_compose:
                 _msgs = _um.messages() if _um else []
                 _by0, _by1 = 128, 644
                 _total = len(_msgs)
@@ -6859,7 +6977,156 @@ def main():
                     _ts = "%ds" % int(_now_m - _mono)
                     text(mono, _ts, int(1248 - tw(mono, _ts, 22)), int(_yy), 22, UG)
                     text(mono, str(_txt)[:92], 220, int(_yy), 24, C(200, 255, 230, 210))
-                _hintbar("[UP/DN] przewin   [A] APRS wl/wyl   [<-/->] zakladka   [ESC] mapa")
+                _nlabel = "[N] Wznow szkic" if uvk5_c_started else "[N] Nowa"
+                _hintbar("[UP/DN] przewin   %s   [A] APRS wl/wyl   [<-/->] zakladka   [ESC] mapa" % _nlabel)
+
+            # ============== WIADOMOSCI > REDAKTOR APRS (nakladka) ==============
+            # Buduje i pokazuje ramke TNC2 — nic NIE nadaje, przycisk WYSLIJ zablokowany.
+            else:
+                if uvk5_c_err and (_now_m - uvk5_c_err_t) > 1.5:
+                    uvk5_c_err = ""
+                # active content + preview (pure, stateless encoder calls)
+                _atext = (uvk5_c_text_msg if uvk5_c_type == "message"
+                          else uvk5_c_text_bln if uvk5_c_type == "bulletin"
+                          else uvk5_c_text_sts)
+                _limit = aprsmod.CONTENT_LIMIT[uvk5_c_type]
+                _frame = aprsmod.build_frame(uvk5_c_mycall, uvk5_c_type, dest=uvk5_c_dest,
+                                             bulletin=uvk5_c_bulletin, text=_atext)
+                _complete, _reason = aprsmod.frame_status(uvk5_c_mycall, uvk5_c_type, dest=uvk5_c_dest,
+                                                          bulletin=uvk5_c_bulletin, text=_atext)
+
+                def _wrap_mono(_s, _sz, _maxw):
+                    # width-based wrap that PRESERVES every char (incl. the significant
+                    # addressee spaces) — never word-wraps or collapses runs of spaces.
+                    _ls = []; _cur = ""
+                    for _ch in _s:
+                        if _cur and tw(mono, _cur + _ch, _sz) > _maxw:
+                            _ls.append(_cur); _cur = _ch
+                        else:
+                            _cur += _ch
+                    if _cur: _ls.append(_cur)
+                    return _ls or [""]
+
+                def _cfield(_x, _y, _w, _h, _label, _value, _ph, _focused, _cursor=None, _note=""):
+                    _x, _y, _w, _h = int(_x), int(_y), int(_w), int(_h)
+                    _erh = _focused and bool(uvk5_c_err)
+                    draw_rectangle(_x, _y, _w, _h, C(9, 18, 14, 235))
+                    draw_rectangle_lines_ex(Rectangle(_x, _y, _w, _h),
+                                            2 if _focused else 1, ICE if _focused else TEAL)
+                    text(dispB, _label, int(_x + 12), int(_y + 6), 28, UG)
+                    _vx = _x + 12; _vy = _y + 40
+                    if _value:
+                        text(mono, _value, int(_vx), int(_vy), 26, HI)
+                    else:
+                        text(mono, _ph, int(_vx), int(_vy), 26, UG)
+                    if _focused and _cursor is not None:
+                        _cc = max(0, min(_cursor, len(_value)))
+                        _cx = _vx + tw(mono, _value[:_cc], 26)
+                        draw_line(int(_cx), int(_vy), int(_cx), int(_vy + 30), ICE)
+                    if _erh:
+                        draw_line(_x, _y + _h - 1, _x + _w, _y + _h - 1, WARN)
+                        _ew = tw(mono, uvk5_c_err, 24)
+                        text(mono, uvk5_c_err, int(_x + _w - 12 - _ew), int(_y + 8), 24, WARN)
+                    elif _note:
+                        _nw = tw(mono, _note, 24)
+                        text(mono, _note, int(_x + _w - 12 - _nw), int(_y + 8), 24, UG)
+
+                # --- title row (32,128,1216,44) ---
+                gtext(dispB, "Redaguj APRS", 32, 128, 36, AG, 1)
+                _rx = "Tylko odbior - RX"
+                text(monoB, _rx, int(1248 - tw(monoB, _rx, 24)), 134, 24, UG)
+
+                # --- Typ selector (32,180,1216,44) ---
+                _segs = (("message", "Wiadomosc"), ("bulletin", "Biuletyn"), ("status", "Status"))
+                _sx = 32; _sel_rect = None
+                for _tk, _tl in _segs:
+                    _issel = (uvk5_c_type == _tk)
+                    _tw2 = tw(dispB, _tl, 28)
+                    text(dispB, _tl, int(_sx), 184, 28, HI if _issel else UG)
+                    if _issel:
+                        draw_rectangle(int(_sx), 216, int(_tw2), 3, AG)   # selected underlined AG always
+                        _sel_rect = (int(_sx), int(_tw2))
+                    _sx += int(_tw2) + 48
+                if uvk5_c_field == 0 and _sel_rect:                        # focus ring on the selector
+                    draw_rectangle_lines_ex(Rectangle(_sel_rect[0] - 6, 178, _sel_rect[1] + 12, 42), 2, ICE)
+
+                # --- Nadawca (32,236,592,76) ---
+                _snote = "Uzupelnij SSID 0-15" if uvk5_c_mycall.endswith("-") else ""
+                _cfield(32, 236, 592, 76, "Nadawca - MYCALL + SSID", uvk5_c_mycall,
+                        "Ustaw wlasny znak", uvk5_c_field == 1,
+                        uvk5_c_cursor if uvk5_c_field == 1 else None, _snote)
+
+                # --- Adresowanie (640,236,608,76) — zalezy od typu ---
+                if uvk5_c_type == "message":
+                    _cfield(640, 236, 608, 76, "Odbiorca", uvk5_c_dest, "Znak odbiorcy",
+                            uvk5_c_field == 2, uvk5_c_cursor if uvk5_c_field == 2 else None)
+                elif uvk5_c_type == "bulletin":
+                    _cfield(640, 236, 608, 76, "Numer biuletynu", uvk5_c_bulletin, "0",
+                            uvk5_c_field == 2, None, "BLN%s" % (uvk5_c_bulletin[:1] or "0"))
+                else:   # status: static, skipped by focus
+                    draw_rectangle(640, 236, 608, 76, C(9, 18, 14, 235))
+                    draw_rectangle_lines_ex(Rectangle(640, 236, 608, 76), 1, TEAL)
+                    text(dispB, "Adresowanie", 652, 242, 28, UG)
+                    text(mono, "Status ogolny - bez adresata", 652, 276, 26, UG)
+
+                # --- Tresc (32,324,1216,80) + licznik ---
+                draw_rectangle(32, 324, 1216, 80, C(9, 18, 14, 235))
+                draw_rectangle_lines_ex(Rectangle(32, 324, 1216, 80),
+                                        2 if uvk5_c_field == 3 else 1, ICE if uvk5_c_field == 3 else TEAL)
+                text(dispB, "Tresc", 44, 330, 28, UG)
+                _cnt = "%d/%d" % (len(_atext), _limit)
+                _cntc = WARN if len(_atext) >= _limit else UG
+                text(mono, _cnt, int(1236 - tw(mono, _cnt, 24)), 332, 24, _cntc)
+                text(mono, _atext if _atext else "", 44, 366, 26, HI)
+                if uvk5_c_field == 3:
+                    _cc = max(0, min(uvk5_c_cursor, len(_atext)))
+                    _cx = 44 + tw(mono, _atext[:_cc], 26)
+                    draw_line(int(_cx), 366, int(_cx), 396, ICE)
+                    if uvk5_c_err:
+                        draw_line(32, 403, 1248, 403, WARN)
+                        text(mono, uvk5_c_err, int(44 + tw(dispB, "Tresc", 28) + 24), 332, 24, WARN)
+
+                # --- Podglad TNC2 (32,416,1216,108) ---
+                draw_rectangle(32, 416, 1216, 108, C(7, 14, 11, 245))
+                draw_rectangle_lines_ex(Rectangle(32, 416, 1216, 108), 1, TEAL)
+                text(dispB, "Podglad TNC2", 44, 422, 28, UG)
+                if _complete:
+                    _ct = "Ramka kompletna"; text(monoB, _ct, int(1236 - tw(monoB, _ct, 24)), 424, 24, AG)
+                else:
+                    text(monoB, _reason, int(1236 - tw(monoB, _reason, 24)), 424, 24, WARN)
+                _plines = _wrap_mono(_frame, 24, 1192)[:2]
+                _ply = 462
+                for _li, _pl in enumerate(_plines):
+                    if _li == 0 and _frame.startswith("[MYCALL]"):
+                        # flag the missing sender: colour the literal [MYCALL] token WARN
+                        text(mono, "[MYCALL]", 44, int(_ply), 24, WARN)
+                        _rest = _pl[8:]
+                        text(mono, _rest, int(44 + tw(mono, "[MYCALL]", 24)), int(_ply), 24, C(200, 255, 230, 220))
+                    else:
+                        text(mono, _pl, 44, int(_ply), 24, C(200, 255, 230, 220))
+                    _ply += 30
+
+                # --- Blokada TX (32,536,1216,108) — WYSLIJ zawsze NIEAKTYWNY ---
+                draw_rectangle(48, 558, 184, 56, C(20, 28, 24, 255))
+                draw_rectangle_lines_ex(Rectangle(48, 558, 184, 56), 1, UG)
+                _bt = "WYSLIJ"
+                text(monoB, _bt, int(48 + 92 - tw(monoB, _bt, 24) / 2), 572, 24, UG)
+                if aprsmod.clean_callsign(uvk5_c_mycall) and aprsmod.valid_callsign(uvk5_c_mycall):
+                    _l1 = "Wymaga firmware TX"
+                    _l2 = "Znak ustawiony. Wysylka po dodaniu obslugi TX po kablu."
+                else:
+                    _l1 = "Wymaga znaku + firmware TX"
+                    _l2 = "Ustaw wlasny MYCALL. Firmware po kablu obsluguje tylko RX."
+                text(monoB, _l1, 256, 556, 24, WARN)
+                text(mono, _l2, 256, 588, 24, UG)
+
+                # --- Legenda (zalezna od aktywnego pola) ---
+                if uvk5_c_field == 0:
+                    _hintbar("[<-/->] typ ramki   [TAB] / [UP/DN] pole   [ENTER] dalej   [ESC] zapisz szkic i wroc")
+                elif uvk5_c_field == 2 and uvk5_c_type == "bulletin":
+                    _hintbar("[0-9] numer biuletynu   [TAB] / [UP/DN] pole   [ENTER] dalej   [ESC] zapisz szkic i wroc")
+                else:
+                    _hintbar("[wpisz] tekst   [<-/->] kursor   [HOME/END]   [TAB] pole   [ENTER] dalej   [ESC] zapisz szkic i wroc")
 
         if prox_screen:
             PST = ("UNKNOWN", "WEAK", "NEAR", "CLOSE", "VERY CLOSE", "LOST")

@@ -167,3 +167,84 @@ def _compressed(rep: AprsReport, body: str) -> None:
             rep.speed_kn = (1.08 ** s) - 1.0
         # c == 90 ('{') => pre-calculated range, not course/speed
     rep.comment = body[13:]
+
+
+# ---------------------------------------------------------------------------
+# Compose side: build an APRS TNC2 line for PREVIEW ONLY. Nothing here
+# transmits - the companion is RX-only. A real send needs a TX-capable firmware
+# command AND a valid callsign; these are pure string builders + validators so
+# the compose form is ready for that day without ever keying the radio.
+# ---------------------------------------------------------------------------
+
+APRS_TOCALL = "APWDG"                  # our experimental destination (tocall)
+_CALL_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+CONTENT_LIMIT = {"message": 67, "bulletin": 67, "status": 62}
+
+
+def clean_callsign(s: str) -> str:
+    """Upper-case; keep only A-Z, 0-9 and the SSID '-'. Does not validate."""
+    return "".join(c for c in s.upper() if c in _CALL_CHARS or c == "-")
+
+
+def valid_callsign(s: str) -> bool:
+    """True for BASE or BASE-SSID: BASE is 1-6 of [A-Z0-9], SSID is 0..15."""
+    s = s.upper()
+    base, sep, ssid = s.partition("-")
+    if sep:
+        if not ssid.isdigit() or not (0 <= int(ssid) <= 15):
+            return False
+    return 1 <= len(base) <= 6 and all(c in _CALL_CHARS for c in base)
+
+
+def sanitize_content(s: str, kind: str = "message") -> str:
+    """Keep printable ASCII (0x20-0x7E); drop '|' and '~' (APRS-reserved) and,
+    for a message, '{' (it starts the message number). Truncate to the limit."""
+    bad = "|~" + ("{" if kind == "message" else "")
+    out = "".join(c for c in s if 0x20 <= ord(c) <= 0x7E and c not in bad)
+    return out[:CONTENT_LIMIT.get(kind, 67)]
+
+
+def _addressee(kind: str, dest: str = "", bulletin: str = "0") -> str:
+    """9-char addressee field, space-padded on the right (APRS101 ch.14)."""
+    if kind == "bulletin":
+        d = bulletin[:1] if bulletin[:1].isdigit() else "0"
+        core = "BLN" + d
+    else:
+        core = clean_callsign(dest)
+    return (core + "         ")[:9]
+
+
+def build_frame(mycall: str, kind: str = "message", dest: str = "",
+                bulletin: str = "0", text: str = "", msgno: str = "01") -> str:
+    """The TNC2 line this draft WOULD send - PREVIEW ONLY, never transmitted.
+      message:  MYCALL>APWDG::ADDR_____:text{NN   (addressee padded to 9)
+      bulletin: MYCALL>APWDG::BLN0_____:text
+      status:   MYCALL>APWDG:>text
+    Empty mycall -> literal '[MYCALL]' so the UI can flag the missing sender."""
+    src = clean_callsign(mycall) or "[MYCALL]"
+    body = sanitize_content(text, kind)
+    if kind == "status":
+        info = ">" + body
+    elif kind == "bulletin":
+        info = ":" + _addressee("bulletin", bulletin=bulletin) + ":" + body
+    else:                                          # message
+        mn = "".join(c for c in msgno if c.isalnum())[:5] or "01"
+        info = ":" + _addressee("message", dest=dest) + ":" + body + "{" + mn
+    return "%s>%s:%s" % (src, APRS_TOCALL, info)
+
+
+def frame_status(mycall: str, kind: str = "message", dest: str = "",
+                 bulletin: str = "0", text: str = "") -> tuple:
+    """(complete, reason) for the preview status line. Order = first problem."""
+    if not clean_callsign(mycall):
+        return False, "brak nadawcy"
+    if not valid_callsign(mycall):
+        return False, "zly nadawca"
+    if kind == "message":
+        if not clean_callsign(dest):
+            return False, "brak adresata"
+        if not valid_callsign(dest):
+            return False, "zly adresat"
+    if not sanitize_content(text, kind).strip():
+        return False, "brak tresci"
+    return True, "ramka kompletna"
