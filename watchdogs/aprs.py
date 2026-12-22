@@ -47,10 +47,10 @@ def _san_call(s: str) -> str:
 
 def decode(line: str) -> Optional[AprsReport]:
     """Decode one 'SRC>DEST,path:info' TNC2 line. Never raises."""
-    if ">" not in line or ":" not in line:
-        return None
-    head, info = line.split(":", 1)      # first ':' only; later colons are info
-    src, rest = head.split(">", 1)
+    head, sep, info = line.partition(":")   # first ':' only; later colons are info
+    if not sep or ">" not in head:          # a ':' that only appears inside info
+        return None                         # (e.g. 'foo:>bar') is not a TNC2 header
+    src, _gt, rest = head.partition(">")
     parts = rest.split(",", 1)
     dest = parts[0]
     path = parts[1] if len(parts) > 1 else ""
@@ -72,7 +72,7 @@ def decode(line: str) -> Optional[AprsReport]:
             rep.kind, rep.comment = "status", info[1:]
         elif t == ":":
             rep.kind, rep.comment = "message", info[1:]
-    except (ValueError, IndexError):
+    except (ValueError, IndexError, OverflowError):
         rep.error = "parse"
     return rep
 
@@ -162,9 +162,9 @@ def _compressed(rep: AprsReport, body: str) -> None:
         t = _b91(cs[2]) if len(cs) >= 3 else 0
         if (t & 0x18) == 0x10:
             pass                       # altitude encoding -> deferred
-        elif 0 <= c <= 89:
-            rep.course = c * 4 if c > 0 else 360
-            rep.speed_kn = (1.08 ** s) - 1.0
+        elif 0 <= c <= 89 and 0 <= s <= 89:   # valid base-91 range; a garbage
+            rep.course = c * 4 if c > 0 else 360   # byte (e.g. U+FFFD -> 65500)
+            rep.speed_kn = (1.08 ** s) - 1.0       # would overflow 1.08**s
         # c == 90 ('{') => pre-calculated range, not course/speed
     rep.comment = body[13:]
 

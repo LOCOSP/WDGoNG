@@ -64,6 +64,7 @@ def deframe(buf: bytes):
         return None
     body = obf(buf[i + 4:i + 4 + size])         # payload only (CRC is a placeholder)
     command, dsize = struct.unpack("<HH", body[:4])
+    dsize = max(0, min(dsize, len(body) - 4))   # never trust the frame's own length
     return command, body[4:4 + dsize], buf[end + 2:]
 
 
@@ -150,10 +151,18 @@ def take_k5_lines(buf: bytes) -> Tuple[list, bytes]:
 
 
 def parse_sweep(fields) -> list:
-    """K5,SWEEP,<start>,<step>,<points>,<hex> -> [(freq_mhz, dbm|None), ...]."""
+    """K5,SWEEP,<start>,<step>,<points>,<hex> -> [(freq_mhz, dbm|None), ...].
+
+    `points` is clamped to the request cap (64) and the hex field must actually
+    carry two chars per point, so a crafted reply with a huge count or a short
+    body cannot spin the loop or over-read."""
     start, step, points, hexs = int(fields[2]), int(fields[3]), int(fields[4]), fields[5]
+    points = max(0, min(64, points))
     out = []
     for n in range(points):
-        v = int(hexs[2 * n:2 * n + 2], 16)
+        seg = hexs[2 * n:2 * n + 2]
+        if len(seg) < 2:
+            break
+        v = int(seg, 16)
         out.append((mhz(start + n * step), None if v == 0 else v - 160))
     return out

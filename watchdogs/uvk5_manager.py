@@ -37,6 +37,8 @@ PROG_WINDOW_S = 7.0          # ride out the post-hello programming session
 BUSY_BACKOFF_S = (1.0, 2.0, 4.0)
 REISSUE_S = 1.5              # re-send an unsatisfied desired command this often
 STATION_TTL_S = 2 * 3600     # drop a station this long after its last packet
+MAX_RX_BUF = 8192            # cap the serial reassembly buffer (no-newline flood guard)
+MAX_STATIONS = 500           # hard cap; a crafted-callsign flood evicts the oldest
 
 # Companion-app RX presets: (label, mhz, mod, bw). RX only - no callsign, no TX.
 PRESETS = [
@@ -56,6 +58,7 @@ def _default_transport(dev: str):
     s.parity = "N"
     s.stopbits = 1
     s.timeout = 0.05
+    s.write_timeout = 1.0    # a stuck driver must not hang a write (and thus stop())
     s.dtr = False            # held inactive so opening never pulses a reset
     s.rts = False
     s.open()
@@ -347,9 +350,13 @@ class UVK5Manager:
     # --- the loop ---------------------------------------------------------
 
     def _run(self):
-        while not self._stop.is_set():
-            self._tick()
-        # loop ended; stop() does the clean shutdown
+        try:
+            while not self._stop.is_set():
+                self._tick()
+        finally:
+            # whatever ends the loop (stop, read error, or an unforeseen raise),
+            # never leave the UI believing the radio is still connected.
+            self.connected = False
 
     def _tick(self):
         """One read + reconcile step. Separated so tests can drive it."""
@@ -361,6 +368,10 @@ class UVK5Manager:
             self._stop.set()
             return
         rows, self._buf = P.take_k5_lines(self._buf)
+        if len(self._buf) > MAX_RX_BUF:
+            # no complete line in a large buffer: a flood with no newline, or
+            # garbage. Keep only a tail to resync on the next real 'K5,' line.
+            self._buf = self._buf[-1024:]
         for r in rows:
             self._dispatch(r)
         self._reconcile()
@@ -405,7 +416,9 @@ class UVK5Manager:
                 self._emit("tune", self._vfo_rx)
             elif kind == "ERR":
                 self._on_err(r[2] if len(r) > 2 else "")
-        except (ValueError, IndexError):
+        except (ValueError, IndexError, OverflowError):
+            # malformed field (huge freq -> OverflowError on mhz(), short row,
+            # bad int): drop this line, keep receiving.
             pass
 
     def _on_ok(self, r: list):
@@ -440,6 +453,10 @@ class UVK5Manager:
         with self._lock:
             st = self._stations.get(rep.source)
             if st is None:
+                if len(self._stations) >= MAX_STATIONS:
+                    # crafted-callsign flood: evict the least-recently-heard
+                    oldest = min(self._stations, key=lambda k: self._stations[k].last_mono)
+                    del self._stations[oldest]
                 st = Station(call=rep.source)
                 self._stations[rep.source] = st
             st.count += 1
