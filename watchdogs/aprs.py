@@ -237,14 +237,14 @@ def frame_status(mycall: str, kind: str = "message", dest: str = "",
                  bulletin: str = "0", text: str = "") -> tuple:
     """(complete, reason) for the preview status line. Order = first problem."""
     if not clean_callsign(mycall):
-        return False, "brak nadawcy"
+        return False, "no sender call"
     if not valid_callsign(mycall):
-        return False, "zly nadawca"
+        return False, "bad sender call"
     if kind == "message":
         if not clean_callsign(dest):
-            return False, "brak adresata"
+            return False, "no addressee"
         if not valid_callsign(dest):
-            return False, "zly adresat"
+            return False, "bad addressee"
     if not sanitize_content(text, kind).strip():
-        return False, "brak tresci"
-    return True, "ramka kompletna"
+        return False, "empty body"
+    return True, "frame ready"

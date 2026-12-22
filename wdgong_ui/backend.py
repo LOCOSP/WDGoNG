@@ -3918,27 +3918,27 @@ class Backend:
                 exclude.add(live)
             found = m.detect(exclude=tuple(exclude))
             if not found:
-                self._term("[UVK5] radia nie znaleziono (wepnij kabel UV-K5)", "warn")
+                self._term("[UVK5] radio not found (plug in the UV-K5 cable)", "warn")
                 return
             if len(found) > 1:
-                self._term("[UVK5] kilku kandydatów: %s - zostaw tylko UV-K5"
+                self._term("[UVK5] several candidates: %s - leave only the UV-K5"
                            % ", ".join(d for d, _ in found), "warn")
                 return
             dev, ver = found[0]
             if m.connect(dev):
-                self._term("[UVK5] %s @ %s - polaczono (RX)" % (ver, dev), "raw")
+                self._term("[UVK5] %s @ %s - connected (RX)" % (ver, dev), "raw")
                 if not m.has_aprs():
-                    self._term("[UVK5] obraz %s bez APRS - tylko RSSI/skan" % m.variant, "warn")
+                    self._term("[UVK5] image %s without APRS - RSSI/scan only" % m.variant, "warn")
             else:
-                self._term("[UVK5] brak hello na %s" % dev, "warn")
+                self._term("[UVK5] no hello on %s" % dev, "warn")
         except Exception as exc:
-            self._term("[UVK5] detekcja nie powiodła się: %s" % exc, "warn")
+            self._term("[UVK5] detection failed: %s" % exc, "warn")
 
     def _act_uvk5_off(self) -> None:
         m = self._mgrs.get("uvk5")
         if m is not None:
             m.stop()
-            self._term("[UVK5] odłączone", "raw")
+            self._term("[UVK5] disconnected", "raw")
 
     def uvk5(self):
         return self._mgrs.get("uvk5")

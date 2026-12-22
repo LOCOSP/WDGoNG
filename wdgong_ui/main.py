@@ -840,7 +840,7 @@ def main():
     uvk5_c_cursor = 0        # pozycja kursora w aktywnym polu tekstowym
     uvk5_c_err = ""          # krotki komunikat bledu przy etykiecie aktywnego pola
     uvk5_c_err_t = 0.0       # czas pokazania bledu (zanik po ~1.5s)
-    uvk5_c_started = False   # czy istnieje szkic ([N] = "Wznow szkic" vs "Nowa")
+    uvk5_c_started = False   # czy istnieje szkic ([N] = "Resume draft" vs "Nowa")
     cluster_screen = False   # Cluster-core (node fleet) screen
     fleet_sel = 0            # selected row in the fleet health table (for manual channel pins)
     cluster_overlay = None   # fleet-screen modal: None | "release" | "export" (QR of the fleet key)
@@ -2131,15 +2131,15 @@ def main():
                             if kind == "call":
                                 u = ch.upper()
                                 if u in _CALL_OK:
-                                    if len(val) >= limit: err = "Limit znaku"
+                                    if len(val) >= limit: err = "Call too long"
                                     else: val = val[:cur] + u + val[cur:]; cur += 1
                                 else:
-                                    err = "Uzyj A-Z 0-9 -"
+                                    err = "Use A-Z 0-9 -"
                             else:   # content: printable ASCII, no reserved bytes
                                 if not (0x20 <= ord(ch) <= 0x7E) or ch in bad:
-                                    err = "Uzyj ASCII"
+                                    err = "Use ASCII"
                                 elif len(val) >= limit:
-                                    err = "Limit %d znakow" % limit
+                                    err = "Limit %d chars" % limit
                                 else:
                                     val = val[:cur] + ch + val[cur:]; cur += 1
                             c = get_char_pressed()
@@ -2187,7 +2187,7 @@ def main():
                             c = get_char_pressed()
                             while c > 0:
                                 if chr(c).isdigit(): uvk5_c_bulletin = chr(c); uvk5_c_cursor = 1
-                                else: _e = "Uzyj 0-9"
+                                else: _e = "Use 0-9"
                                 c = get_char_pressed()
                             if is_key_pressed(KEY_BACKSPACE): uvk5_c_bulletin = "0"
                         else:                               # odbiorca (message)
@@ -6692,17 +6692,17 @@ def main():
             # --- header (y 16..60) ---
             gtext(dispB, "RADIO UV-K5", 32, 16, 36, AG, 1)
             if not _conn:
-                _hs = "BRAK POLACZENIA"
+                _hs = "NO CONNECTION"
                 text(dispB, _hs, int(W - 32 - tw(dispB, _hs, 28)), 24, 28, WARN)
             else:
-                _wantmap = {"vfo": "VFO", "scan": "SKANER", "aprs": "APRS RX",
+                _wantmap = {"vfo": "VFO", "scan": "SCANNER", "aprs": "APRS RX",
                             "stream": "RSSI", "idle": "IDLE"}
                 _ml = _wantmap.get(_ust.get("want"), str(_ust.get("want") or "").upper())
                 _hs = "%s  /  %s  /  RX ONLY" % (_ust.get("version") or "UV-K5", _ml)
                 text(mono, _hs, int(W - 32 - tw(mono, _hs, 24)), 30, 24, C(200, 255, 230, 220))
 
             # --- tabs (y 68..112) ---
-            _tabs = ("VFO", "SKANER", "STACJE", "WIADOMOSCI")
+            _tabs = ("VFO", "SCANNER", "STATIONS", "MESSAGES")
             _tabx = 32
             for _i, _tn in enumerate(_tabs):
                 _on = (_i == uvk5_tab)
@@ -6718,11 +6718,11 @@ def main():
                 draw_rectangle_lines_ex(Rectangle(32, 128, 792, 188), 1, C(120, 230, 170, 45))
                 _scl = _scale_box[0]
                 if uvk5_edit:
-                    text(monoB, "EDYCJA", 48, 142, 24, ICE)
+                    text(monoB, "EDIT", 48, 142, 24, ICE)
                     _hz = int(uvk5_edit_hz)
                     _fs = "%03d.%05d" % (_hz // 1000000, (_hz % 1000000) // 10)
                 else:
-                    text(monoB, "CZESTOTLIWOSC RX", 48, 142, 24, UG)
+                    text(monoB, "RX FREQUENCY", 48, 142, 24, UG)
                     _hz = int(round(uvk5_vfo_mhz * 1000000))
                     _ip, _fp = ("%.5f" % (_hz / 1000000.0)).split(".")
                     _fp = _fp.rstrip("0")
@@ -6741,15 +6741,15 @@ def main():
 
                 # parameters (32,328,792,68)
                 draw_rectangle(32, 328, 792, 68, C(9, 16, 13, 255))
-                _bwtxt = "FILTR WASKI" if uvk5_vfo_bw == "narrow" else "FILTR SZEROKI"
-                text(monoB, "%s     %s     KROK %g kHz"
+                _bwtxt = "FILTER NARROW" if uvk5_vfo_bw == "narrow" else "FILTER WIDE"
+                text(monoB, "%s     %s     STEP %g kHz"
                      % (_modestr(uvk5_vfo_mod, uvk5_vfo_bw), _bwtxt, uvk5_step_khz),
                      48, 346, 26, C(200, 255, 230, 220))
 
                 # S-METER (32,408,792,236)
                 draw_rectangle(32, 408, 792, 236, C(9, 16, 13, 255))
                 draw_rectangle_lines_ex(Rectangle(32, 408, 792, 236), 1, C(120, 230, 170, 30))
-                text(monoB, "SILA SYGNALU", 48, 424, 28, UG)
+                text(monoB, "SIGNAL", 48, 424, 28, UG)
                 _rssi = _ust.get("rssi"); _age = _ust.get("rssi_age")
                 _live = (_conn and isinstance(_rssi, (int, float))
                          and (_age is None or _age <= 0.8))
@@ -6787,13 +6787,13 @@ def main():
                 _rrf = _ust.get("radio_freq")
                 _rrfs = ("%.4f MHz" % _rrf) if (_conn and _rrf) else "----.---- MHz"
                 text(mono, "RADIO %s   STATE %s   SQL %s"
-                     % (_rrfs, _rm, "OTWARTY" if _live else "ZAMKNIETY"),
+                     % (_rrfs, _rm, "OPEN" if _live else "CLOSED"),
                      48, 596, 22, UG)
 
                 # PRESETY (840,128,408,516)
                 draw_rectangle(840, 128, 408, 516, C(9, 18, 14, 255))
                 draw_rectangle_lines_ex(Rectangle(840, 128, 408, 516), 1, C(120, 230, 170, 45))
-                text(dispB, "PRESETY", 856, 140, 28, AG)
+                text(dispB, "PRESETS", 856, 140, 28, AG)
                 _ps = _um.presets() if _um else []
                 _curf = _um.vfo_freq() if _um else uvk5_vfo_mhz
                 _py = 188
@@ -6810,9 +6810,9 @@ def main():
 
                 _hint = ("[<-/->] cyfra   [UP/DN] +/-   [M] mod   [B] pasmo   [ENTER] OK   [ESC] anuluj"
                          if uvk5_edit else
-                         ("[UP/DN] wybor   [ENTER] zastosuj   [P]/[ESC] zamknij liste"
+                         ("[UP/DN] select   [ENTER] apply   [P]/[ESC] close list"
                           if uvk5_preset_focus else
-                          "[UP/DN] krok %g kHz   [K] krok   [ENTER] edycja   [P] presety   [<-/->] zakladka   [ESC] mapa" % uvk5_step_khz))
+                          "[UP/DN] step %g kHz   [K] step   [ENTER] edit   [P] presets   [<-/->] tab   [ESC] map" % uvk5_step_khz))
                 _hintbar(_hint)
 
             # ========================== SKANER ==========================
@@ -6828,7 +6828,7 @@ def main():
                 # readout bar (32,128,1216,44)
                 draw_rectangle(32, 128, 1216, 44, C(9, 16, 13, 255))
                 if not _lp or not _lr:
-                    text(mono, "Skaner 2m (sweep)... zbieram probki.", 48, 138, 22, UG)
+                    text(mono, "Scanning 2m (sweep)... collecting samples.", 48, 138, 22, UG)
                     _pk = None; _curi = 0; _pts = 0; _start = 144.0; _step = 0.025
                 else:
                     _start, _step, _pts = _lp
@@ -6842,17 +6842,17 @@ def main():
                     text(mono, _agestr, _ax, 138, 22, UG)
                     if uvk5_scan_cursor >= 0 and _pk is not None and _curi != _pk:
                         _cd = _lr[_curi]
-                        text(monoB, "KURSOR %.4f MHz   %s"
+                        text(monoB, "CURSOR %.4f MHz   %s"
                              % (_start + _curi * _step,
                                 ("%d dBm" % int(_cd)) if _cd is not None else "--"),
                              48, 132, 30, ICE)
                         _pd = _lr[_pk]
-                        _pstr = "PIK %.4f MHz   %s" % (_start + _pk * _step,
+                        _pstr = "PEAK %.4f MHz   %s" % (_start + _pk * _step,
                                 ("%d dBm" % int(_pd)) if _pd is not None else "--")
                         text(mono, _pstr, int(_ax - 24 - tw(mono, _pstr, 22)), 138, 22, WARN)
                     else:
                         _pd = _lr[_pk] if _pk is not None else None
-                        text(monoB, "PIK %.4f MHz   %s"
+                        text(monoB, "PEAK %.4f MHz   %s"
                              % (_start + (_pk if _pk is not None else 0) * _step,
                                 ("%d dBm" % int(_pd)) if _pd is not None else "--"),
                              48, 132, 30, WARN if _pd is not None else UG)
@@ -6909,16 +6909,16 @@ def main():
                     draw_line(_ccx, int(_sy0), _ccx, int(_sy0 + _sh), ICE)
                     draw_line(_ccx, int(_wy), _ccx, int(_wy + _wh), ICE)
                 if _stale and _lp:
-                    text(mono, "BRAK NOWEGO POMIARU", 48, int(_wy + _wh + 6), 22, UG)
+                    text(mono, "NO NEW SWEEP", 48, int(_wy + _wh + 6), 22, UG)
 
-                _hintbar("[UP/DN] kursor   [P] sledz pik   [ENTER] stroj w VFO   [<-/->] zakladka   [ESC] mapa")
+                _hintbar("[UP/DN] cursor   [P] track peak   [ENTER] tune in VFO   [<-/->] tab   [ESC] map")
 
             # ========================== STACJE ==========================
             elif uvk5_tab == 2:
                 _sts = sorted(bk.uvk5_stations(), key=lambda s: -s.last_mono)
                 _by0, _by1 = 128, 644
                 if not _sts:
-                    text(mono, "Brak stacji. APRS RX na 144.800 MHz - czekam na pakiet.",
+                    text(mono, "No stations. APRS RX on 144.800 MHz - waiting for a packet.",
                          32, _by0 + 10, 24, UG)
                 else:
                     uvk5_sel = max(0, min(uvk5_sel, len(_sts) - 1))
@@ -6943,7 +6943,7 @@ def main():
                     elif _s.approximate:
                         text(mono, "pozycja przyblizona", _dx, int(_yy), 24, WARN); _yy += 36
                     else:
-                        text(mono, "bez pozycji (status/wiadomosc)", _dx, int(_yy), 24, UG); _yy += 36
+                        text(mono, "no position (status/message)", _dx, int(_yy), 24, UG); _yy += 36
                     if _s.course is not None and _s.speed_kn is not None:
                         text(mono, "kurs %03d   %.0f kn (%.0f km/h)" % (_s.course, _s.speed_kn,
                              _s.speed_kn * 1.852), _dx, int(_yy), 24, C(200, 255, 230, 200)); _yy += 34
@@ -6951,9 +6951,9 @@ def main():
                         text(mono, "symbol %s   typ %s" % (_s.symbol, _s.kind), _dx, int(_yy), 24, UG); _yy += 34
                     if _s.comment:
                         text(mono, str(_s.comment)[:52], _dx, int(_yy), 24, C(200, 255, 230, 200)); _yy += 34
-                    text(mono, "pakietow: %d   %ds temu" % (_s.count, int(_now_m - _s.last_mono)),
+                    text(mono, "packets: %d   %ds ago" % (_s.count, int(_now_m - _s.last_mono)),
                          _dx, int(_yy), 24, UG)
-                _hintbar("[UP/DN] wybor   [A] APRS wl/wyl   [<-/->] zakladka   [ESC] mapa")
+                _hintbar("[UP/DN] select   [A] APRS on/off   [<-/->] tab   [ESC] map")
 
             # ======================== WIADOMOSCI ========================
             elif not uvk5_compose:
@@ -6964,7 +6964,7 @@ def main():
                     uvk5_msg_scroll += (_total - uvk5_msg_count)   # new packet must not move read text
                 uvk5_msg_count = _total
                 if not _msgs:
-                    text(mono, "Brak odebranych wiadomosci/biuletynow (to co slychac w eterze, RX).",
+                    text(mono, "No received messages/bulletins (what is on air, RX).",
                          32, _by0 + 10, 24, UG)
                 _row = 32; _maxn = max(1, (_by1 - _by0) // _row)
                 _view = list(reversed(_msgs))      # newest first
@@ -6977,8 +6977,8 @@ def main():
                     _ts = "%ds" % int(_now_m - _mono)
                     text(mono, _ts, int(1248 - tw(mono, _ts, 22)), int(_yy), 22, UG)
                     text(mono, str(_txt)[:92], 220, int(_yy), 24, C(200, 255, 230, 210))
-                _nlabel = "[N] Wznow szkic" if uvk5_c_started else "[N] Nowa"
-                _hintbar("[UP/DN] przewin   %s   [A] APRS wl/wyl   [<-/->] zakladka   [ESC] mapa" % _nlabel)
+                _nlabel = "[N] Resume draft" if uvk5_c_started else "[N] New"
+                _hintbar("[UP/DN] scroll   %s   [A] APRS on/off   [<-/->] tab   [ESC] map" % _nlabel)
 
             # ============== WIADOMOSCI > REDAKTOR APRS (nakladka) ==============
             # Buduje i pokazuje ramke TNC2 — nic NIE nadaje, przycisk WYSLIJ zablokowany.
@@ -7032,12 +7032,12 @@ def main():
                         text(mono, _note, int(_x + _w - 12 - _nw), int(_y + 8), 24, UG)
 
                 # --- title row (32,128,1216,44) ---
-                gtext(dispB, "Redaguj APRS", 32, 128, 36, AG, 1)
-                _rx = "Tylko odbior - RX"
+                gtext(dispB, "Compose APRS", 32, 128, 36, AG, 1)
+                _rx = "Receive only - RX"
                 text(monoB, _rx, int(1248 - tw(monoB, _rx, 24)), 134, 24, UG)
 
                 # --- Typ selector (32,180,1216,44) ---
-                _segs = (("message", "Wiadomosc"), ("bulletin", "Biuletyn"), ("status", "Status"))
+                _segs = (("message", "Message"), ("bulletin", "Bulletin"), ("status", "Status"))
                 _sx = 32; _sel_rect = None
                 for _tk, _tl in _segs:
                     _issel = (uvk5_c_type == _tk)
@@ -7051,29 +7051,29 @@ def main():
                     draw_rectangle_lines_ex(Rectangle(_sel_rect[0] - 6, 178, _sel_rect[1] + 12, 42), 2, ICE)
 
                 # --- Nadawca (32,236,592,76) ---
-                _snote = "Uzupelnij SSID 0-15" if uvk5_c_mycall.endswith("-") else ""
-                _cfield(32, 236, 592, 76, "Nadawca - MYCALL + SSID", uvk5_c_mycall,
-                        "Ustaw wlasny znak", uvk5_c_field == 1,
+                _snote = "Add SSID 0-15" if uvk5_c_mycall.endswith("-") else ""
+                _cfield(32, 236, 592, 76, "Sender - MYCALL + SSID", uvk5_c_mycall,
+                        "Set your own call", uvk5_c_field == 1,
                         uvk5_c_cursor if uvk5_c_field == 1 else None, _snote)
 
                 # --- Adresowanie (640,236,608,76) — zalezy od typu ---
                 if uvk5_c_type == "message":
-                    _cfield(640, 236, 608, 76, "Odbiorca", uvk5_c_dest, "Znak odbiorcy",
+                    _cfield(640, 236, 608, 76, "Addressee", uvk5_c_dest, "Addressee call",
                             uvk5_c_field == 2, uvk5_c_cursor if uvk5_c_field == 2 else None)
                 elif uvk5_c_type == "bulletin":
-                    _cfield(640, 236, 608, 76, "Numer biuletynu", uvk5_c_bulletin, "0",
+                    _cfield(640, 236, 608, 76, "Bulletin number", uvk5_c_bulletin, "0",
                             uvk5_c_field == 2, None, "BLN%s" % (uvk5_c_bulletin[:1] or "0"))
                 else:   # status: static, skipped by focus
                     draw_rectangle(640, 236, 608, 76, C(9, 18, 14, 235))
                     draw_rectangle_lines_ex(Rectangle(640, 236, 608, 76), 1, TEAL)
                     text(dispB, "Adresowanie", 652, 242, 28, UG)
-                    text(mono, "Status ogolny - bez adresata", 652, 276, 26, UG)
+                    text(mono, "General status - no addressee", 652, 276, 26, UG)
 
                 # --- Tresc (32,324,1216,80) + licznik ---
                 draw_rectangle(32, 324, 1216, 80, C(9, 18, 14, 235))
                 draw_rectangle_lines_ex(Rectangle(32, 324, 1216, 80),
                                         2 if uvk5_c_field == 3 else 1, ICE if uvk5_c_field == 3 else TEAL)
-                text(dispB, "Tresc", 44, 330, 28, UG)
+                text(dispB, "Body", 44, 330, 28, UG)
                 _cnt = "%d/%d" % (len(_atext), _limit)
                 _cntc = WARN if len(_atext) >= _limit else UG
                 text(mono, _cnt, int(1236 - tw(mono, _cnt, 24)), 332, 24, _cntc)
@@ -7084,12 +7084,12 @@ def main():
                     draw_line(int(_cx), 366, int(_cx), 396, ICE)
                     if uvk5_c_err:
                         draw_line(32, 403, 1248, 403, WARN)
-                        text(mono, uvk5_c_err, int(44 + tw(dispB, "Tresc", 28) + 24), 332, 24, WARN)
+                        text(mono, uvk5_c_err, int(44 + tw(dispB, "Body", 28) + 24), 332, 24, WARN)
 
                 # --- Podglad TNC2 (32,416,1216,108) ---
                 draw_rectangle(32, 416, 1216, 108, C(7, 14, 11, 245))
                 draw_rectangle_lines_ex(Rectangle(32, 416, 1216, 108), 1, TEAL)
-                text(dispB, "Podglad TNC2", 44, 422, 28, UG)
+                text(dispB, "TNC2 preview", 44, 422, 28, UG)
                 if _complete:
                     _ct = "Ramka kompletna"; text(monoB, _ct, int(1236 - tw(monoB, _ct, 24)), 424, 24, AG)
                 else:
@@ -7109,24 +7109,24 @@ def main():
                 # --- Blokada TX (32,536,1216,108) — WYSLIJ zawsze NIEAKTYWNY ---
                 draw_rectangle(48, 558, 184, 56, C(20, 28, 24, 255))
                 draw_rectangle_lines_ex(Rectangle(48, 558, 184, 56), 1, UG)
-                _bt = "WYSLIJ"
+                _bt = "SEND"
                 text(monoB, _bt, int(48 + 92 - tw(monoB, _bt, 24) / 2), 572, 24, UG)
                 if aprsmod.clean_callsign(uvk5_c_mycall) and aprsmod.valid_callsign(uvk5_c_mycall):
-                    _l1 = "Wymaga firmware TX"
-                    _l2 = "Znak ustawiony. Wysylka po dodaniu obslugi TX po kablu."
+                    _l1 = "Needs TX firmware"
+                    _l2 = "Call set. Sending once cable TX is added."
                 else:
-                    _l1 = "Wymaga znaku + firmware TX"
-                    _l2 = "Ustaw wlasny MYCALL. Firmware po kablu obsluguje tylko RX."
+                    _l1 = "Needs call + TX firmware"
+                    _l2 = "Set your own MYCALL. Cable firmware is RX-only."
                 text(monoB, _l1, 256, 556, 24, WARN)
                 text(mono, _l2, 256, 588, 24, UG)
 
                 # --- Legenda (zalezna od aktywnego pola) ---
                 if uvk5_c_field == 0:
-                    _hintbar("[<-/->] typ ramki   [TAB] / [UP/DN] pole   [ENTER] dalej   [ESC] zapisz szkic i wroc")
+                    _hintbar("[<-/->] frame type   [TAB] / [UP/DN] field   [ENTER] next   [ESC] save draft & back")
                 elif uvk5_c_field == 2 and uvk5_c_type == "bulletin":
-                    _hintbar("[0-9] numer biuletynu   [TAB] / [UP/DN] pole   [ENTER] dalej   [ESC] zapisz szkic i wroc")
+                    _hintbar("[0-9] bulletin number   [TAB] / [UP/DN] field   [ENTER] next   [ESC] save draft & back")
                 else:
-                    _hintbar("[wpisz] tekst   [<-/->] kursor   [HOME/END]   [TAB] pole   [ENTER] dalej   [ESC] zapisz szkic i wroc")
+                    _hintbar("[type] text   [<-/->] cursor   [HOME/END]   [TAB] field   [ENTER] next   [ESC] save draft & back")
 
         if prox_screen:
             PST = ("UNKNOWN", "WEAK", "NEAR", "CLOSE", "VERY CLOSE", "LOST")
