@@ -354,12 +354,12 @@ TABS = [
 MENU_DESC = {
     # SCAN
     "WiFi Scan": "One-shot WiFi scan (SSID, channel, signal, security). ESP32 or AC1200 host card - pick in SYSTEM>Radio. No GPS needed.",
-    "BLE Scan": "Scan nearby Bluetooth LE devices. Runs on the ESP32 / external node (internal CM5 Bluetooth coming later).",
+    "BLE Scan": "Scan nearby Bluetooth LE devices. Runs on the ESP32 / external node, or the uConsole's own CM5 Bluetooth (experimental - set in SYSTEM>Radio).",
     "BT Tracker": "Track one BT device by MAC address (live signal strength).",
     "AirTag Scan": "Detect Apple AirTags and BLE trackers nearby.",
     # SNIFF
     "WiFi Wardrive": "Continuous WiFi scan -> live map + loot log. ESP32 or AC1200 host card (SYSTEM>Radio). GPS optional - scanning starts now, positions tag once it gets a fix.",
-    "BT Wardrive": "Log Bluetooth devices with GPS position to the loot DB.",
+    "BT Wardrive": "Continuous BLE scan -> live map + loot log. ESP32 / node, or the uConsole's own CM5 Bluetooth (experimental, SYSTEM>Radio). GPS optional.",
     "Pkt Sniffer": "Capture raw WiFi packets in monitor mode.",
     "HS Capture": "Capture a WPA handshake (for cracking), saved to SD card.",
     "HS Capture no SD": "Capture a WPA handshake, streamed over serial (no SD card).",
@@ -2326,11 +2326,10 @@ def main():
                         or is_key_pressed(KEY_ENTER) or is_key_pressed(KEY_SPACE)):
                     _cap = _rr[radio_sel][0]
                     _new = bk.radio_cycle(_cap)
-                    # host BLE (internal CM5 Bluetooth) is not on main yet: skip the
-                    # host choice for the BLE row so it never routes there by accident.
+                    # host BLE (the uConsole's own CM5 Bluetooth) is experimental: it is
+                    # allowed, but flag it so the player knows it still needs field testing.
                     if _cap == "ble" and _new == "host":
-                        bk.radio_cycle(_cap)
-                        bk.radio_toast("BLE scan runs on the ESP32/node - internal CM5 Bluetooth coming later")
+                        bk.radio_toast("Host BLE (CM5 Bluetooth) is experimental - please report how it scans")
             if is_key_pressed(KEY_R): bk.radio_detect_refresh()
         if maps_screen:                        # offline-maps manager keys
             _mn = len(maps_rows)
@@ -5753,14 +5752,12 @@ def main():
                     draw_rectangle(44, ry - 4, W - 88, 34, C(34, 211, 219, 28))
                     draw_rectangle(44, ry - 4, 3, 34, TEAL)
                 text(monoB, lab, 60, ry, 20, HI if i == radio_sel else TXT)
-                # host BLE (internal CM5 Bluetooth) is not on main yet: the host column
-                # on the BLE row reads as unavailable, so the matrix never promises it.
-                _ble_no_host = (cap == "ble")
+                # host BLE (the uConsole's own CM5 Bluetooth) is EXPERIMENTAL: it is
+                # offered on the BLE row but tagged, so the matrix never over-promises.
+                _ble_host_exp = (cap == "ble")
                 for ci, cval in enumerate(("auto", "esp32", "host")):
                     cx = 360 + ci * 150
                     avail = (cval == "auto" or (cval == "esp32" and "esp32" in valid) or (cval == "host" and "host" in valid))
-                    if cval == "host" and _ble_no_host:
-                        avail = False
                     on = (choice == cval)
                     col = (SUCCESS if on else (C(90, 110, 130, 255) if avail else C(50, 60, 72, 255)))
                     if on and avail:
@@ -5768,15 +5765,13 @@ def main():
                         draw_rectangle_lines_ex(Rectangle(cx - 8, ry - 2, 128, 28), 1, col)
                     text(mono, ("o" if on else "-") if avail else "x", cx, ry, 20, col)
                     _clab = {"auto": "auto", "esp32": "ESP32", "host": "AC1200"}[cval]
-                    if cval == "host" and _ble_no_host:
-                        _clab = "soon"
+                    if cval == "host" and _ble_host_exp and avail:
+                        _clab = "CM5 BT"
                     text(mono, _clab, cx + 20, ry + 2, 16, col)
-                # the BLE row always serves from the ESP32/node on main (host BLE pending)
-                _res = "esp32" if _ble_no_host else resolved
-                rc = SUCCESS if _res == "esp32" else WARN if _res == "host" else DANGER
-                text(monoB, (_res.upper() or "NONE"), 360 + 3 * 150 + 30, ry, 18, rc)
-                if _ble_no_host:
-                    text(mono, "ESP32 only", 360 + 3 * 150 + 30, ry + 20, 13, DIM)
+                rc = SUCCESS if resolved == "esp32" else WARN if resolved == "host" else DANGER
+                text(monoB, (resolved.upper() or "NONE"), 360 + 3 * 150 + 30, ry, 18, rc)
+                if _ble_host_exp and resolved == "host":
+                    text(mono, "experimental", 360 + 3 * 150 + 30, ry + 20, 13, WARN)
             text(mono, "[UP/DOWN] function   [LEFT/RIGHT/ENTER] change   [R] re-detect   [ESC] back",
                  40, H - 34, 16, TEAL)
 
