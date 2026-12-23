@@ -213,6 +213,7 @@ class Backend:
         self._attack_worker = None
         self._mgrs: dict = {}           # lazily-built host-side managers
         self._scan_done_pulse = False   # one-shot WiFi-scan-finished flag for UI
+        self._host_scan_busy = False    # a one-shot host-card `iw` scan is running
         self._wardrive = None           # "scan_networks"/"scan_bt" => host-loop wardriving (legacy)
         self._wardrive_serial = None    # "wifi"/"bt"/"all" => firmware serial-wardrive streaming
         self._wd_seen = set()           # (MAC, Type) seen this loot session (live new-detection + XP gate)
@@ -2790,6 +2791,91 @@ class Backend:
             return ""
         except Exception as exc:
             self._term("[host-wifi] could not start: %s" % exc, "warn")
+            return str(exc)
+
+    def start_wifi_scan(self) -> None:
+        """A user-initiated WiFi scan. Honors the radio matrix resolve('scan'): a
+        host card (AC1200) does a ONE-SHOT `iw` scan straight into the network list
+        (no GPS, no wardrive, nothing saved); otherwise the ESP32 runs its streaming
+        scan. The caller clears the old list first. This is what lets the host card
+        'just scan' instead of only wardriving."""
+        route = self._radio.resolve("scan") if self._radio is not None else "esp32"
+        if route == "host":
+            why = self._scan_once_host()
+            if not why:
+                return
+            # couldn't start on the host card: fall back to the ESP32 if there is one
+            # and the player did not explicitly pin a card; else say why and stop.
+            if self._radio is not None and (not self._radio.has_esp32() or self._radio.host_card):
+                self.set_status("Scan not started: %s" % why)
+                self._term("[host-wifi] scan: %s" % why, "warn")
+                return
+            self._term("[host-wifi] %s - scan goes to the ESP32" % why, "warn")
+        self.set_mode("scan")
+        self.send("scan_networks")
+
+    def _net_from_iw(self, e: dict, index: int):
+        """One parsed `iw scan` entry -> an app_state.Network (same shape the ESP32
+        CSV produces), so the host list renders in the existing network picker."""
+        from watchdogs.app_state import Network
+        freq = int(e.get("freq") or 0)
+        band = "5" if freq >= 5000 else "2.4"
+        return Network(index=str(index), ssid=e.get("ssid") or "<hidden>", vendor="",
+                       bssid=e.get("bssid", ""), channel=str(e.get("channel", "") or ""),
+                       auth=e.get("auth", "") or "", rssi="%ddBm" % int(e.get("rssi", -100)),
+                       band=band)
+
+    def _scan_once_host(self) -> str:
+        """One-shot `iw dev <iface> scan` on the host card -> state.networks, threaded
+        (the scan blocks a few seconds). No GPS, no wardrive/loot writes. Returns ''
+        when the scan thread started, else the reason it could not."""
+        try:
+            from watchdogs import host_wifi, radio_detect, radio_lease
+            if self._leases is None:
+                return "not available"
+            if self._radio_recovering:
+                return "radio recovery still running"
+            if self._host_scan_busy:
+                return ""                                   # a scan is already running
+            iface, phy, pref_why = self._radio.host_choice(radio_detect.host_wifi_ifaces())
+            if not iface:
+                return pref_why or "no host card"
+            if not phy or self._iface_phy(iface) != phy:
+                return "%s changed meanwhile - try again" % iface
+            try:
+                claim = radio_lease.claim(self._leases, "host Wi-Fi scan-once", [phy])
+            except radio_lease.Busy as e:
+                return "%s is in use by %s" % (iface, e.owner)
+            if self._iface_phy(iface) != phy:
+                claim.release()
+                return "%s changed meanwhile - try again" % iface
+            self._host_scan_busy = True
+
+            def _run():
+                import subprocess
+                n = 0
+                try:
+                    r = subprocess.run([host_wifi._sys_tool("iw"), "dev", iface, "scan"],
+                                       capture_output=True, text=True, timeout=20)
+                    for e in host_wifi.parse_iw_scan(r.stdout):
+                        if self.state is not None:
+                            self.state.networks.append(self._net_from_iw(e, n))
+                        n += 1
+                    self.set_status("Scan once: %d networks (%s, not saved)" % (n, iface))
+                    self._term("[host-wifi] scan once: %d networks on %s" % (n, iface), "ok")
+                except Exception as exc:
+                    self._term("[host-wifi] scan once failed: %s" % exc, "warn")
+                finally:
+                    if self.state is not None:
+                        self.state.scan_done = True
+                    self._scan_done_pulse = True
+                    self._host_scan_busy = False
+                    claim.release()
+
+            threading.Thread(target=_run, daemon=True).start()
+            return ""
+        except Exception as exc:
+            self._term("[host-wifi] scan once: %s" % exc, "warn")
             return str(exc)
 
     @staticmethod

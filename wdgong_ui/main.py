@@ -1347,10 +1347,15 @@ def main():
             try: bk.net and bk.net.clear()
             except Exception: pass
             if cmd in ("scan_bt", "scan_airtag"): bk.ble_devices.clear()
-            # only the WiFi scan streams CSV rows that need scan-mode routing; BLE/AirTag
-            # are parsed by their own regexes, so keep idle (airtag counts must not hit the
-            # CSV parser)
-            bk.set_mode("scan" if cmd == "scan_networks" else "idle")
+            if cmd == "scan_networks":
+                # honor the radio matrix: a host AC1200 does a one-shot scan list,
+                # the ESP32 does its streaming scan. start_wifi_scan() picks and runs.
+                bk.start_wifi_scan()
+                running_keys.add(skey); scanning = True
+                bk.set_status("running " + label); return
+            # BLE/AirTag are parsed by their own regexes, so keep idle (airtag counts
+            # must not hit the CSV parser)
+            bk.set_mode("idle")
         elif cmd.startswith("start_sniffer"):
             bk.set_mode("sniffer")
         else:
