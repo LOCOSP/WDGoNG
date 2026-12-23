@@ -1748,8 +1748,24 @@ class Backend:
     def radio_cycle(self, cap: str) -> str:
         return self._radio.cycle(cap) if self._radio is not None else ""
 
+    def radio_toast(self, msg: str) -> None:
+        """Show a short note over the radio screen (reuses the radio toast bubble)."""
+        import time as _t
+        self.mc_bubble = (str(msg)[:72], _t.time() + 4.0)
+
     def radio_both(self) -> bool:
         return bool(self._radio and self._radio.detect.get("both"))
+
+    def radio_wifi_on_host(self) -> bool:
+        """Read-only: does the WiFi scan or wardrive currently resolve to the host
+        card? Used by the HUD hint to stay quiet once the player has routed Wi-Fi to
+        the AC1200 (no routing side effects)."""
+        if self._radio is None:
+            return False
+        try:
+            return self._radio.resolve("scan") == "host" or self._radio.resolve("wardrive") == "host"
+        except Exception:
+            return False
 
     def radio_summary(self) -> str:
         if self._radio is None:
