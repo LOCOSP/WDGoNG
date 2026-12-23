@@ -354,7 +354,7 @@ TABS = [
 MENU_DESC = {
     # SCAN
     "WiFi Scan": "One-shot WiFi scan (SSID, channel, signal, security). ESP32 or AC1200 host card - pick in SYSTEM>Radio. No GPS needed.",
-    "BLE Scan": "Scan nearby Bluetooth LE devices. Runs on the ESP32 / external node, or the uConsole's own CM5 Bluetooth (experimental - set in SYSTEM>Radio).",
+    "BLE Scan": "Scan nearby Bluetooth LE devices. Runs on the ESP32 / external node. (Host CM5 Bluetooth is a BT Wardrive option, not a one-shot scan.)",
     "BT Tracker": "Track one BT device by MAC address (live signal strength).",
     "AirTag Scan": "Detect Apple AirTags and BLE trackers nearby.",
     # SNIFF
@@ -1350,9 +1350,12 @@ def main():
             if cmd == "scan_networks":
                 # honor the radio matrix: a host AC1200 does a one-shot scan list,
                 # the ESP32 does its streaming scan. start_wifi_scan() picks and runs.
-                bk.start_wifi_scan()
-                running_keys.add(skey); scanning = True
-                bk.set_status("running " + label); return
+                # Only show 'running' if it actually started (a pinned busy card is
+                # refused - keep its reason on the status bar, do not fake 'running').
+                if bk.start_wifi_scan():
+                    running_keys.add(skey); scanning = True
+                    bk.set_status("running " + label)
+                return
             # BLE/AirTag are parsed by their own regexes, so keep idle (airtag counts
             # must not hit the CSV parser)
             bk.set_mode("idle")

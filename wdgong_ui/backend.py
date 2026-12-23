@@ -2769,7 +2769,7 @@ class Backend:
                 else:
                     self._term("[host-wifi] %s - Wi-Fi goes to the ESP32" % why, "warn")
                     serial_bands += ["wifi24", "wifi5"]
-            else:
+            elif self._radio is None or self._radio.has_esp32():
                 serial_bands += ["wifi24", "wifi5"]
 
         # --- BLE source: the host's own Bluetooth (CM5) or the ESP32 node ---
@@ -2786,7 +2786,7 @@ class Backend:
                 else:
                     self._term("[host-ble] %s - BLE goes to the ESP32" % why, "warn")
                     serial_bands += ["ble"]
-            else:
+            elif self._radio is None or self._radio.has_esp32():
                 serial_bands += ["ble"]
 
         # --- the ESP32 node streams whatever bands the host did not take ----
@@ -2875,33 +2875,51 @@ class Backend:
                 except Exception:
                     pass
                 raise
+            # Confirm the scanner actually came up (bleak/BlueZ present, adapter free)
+            # before claiming success - otherwise an 'all' wardrive would show BLE
+            # running with no data and never fall back to the ESP32. hb.stop() joins,
+            # and its on_exit resumes the proximity peer we paused.
+            if not hb.wait_ready(3.0) or hb.error or not hb.running():
+                why = hb.error or "BLE scanner did not start"
+                try:
+                    hb.stop()
+                except Exception:
+                    pass
+                self._term("[host-ble] %s" % why, "warn")
+                return why
             self._host_ble = hb
             self._term("[host-ble] BLE wardrive on the host adapter (experimental)", "ok")
             return ""
         except Exception as exc:
+            try:
+                self.prox_resume()
+            except Exception:
+                pass
             self._term("[host-ble] could not start: %s" % exc, "warn")
             return str(exc)
 
-    def start_wifi_scan(self) -> None:
+    def start_wifi_scan(self) -> bool:
         """A user-initiated WiFi scan. Honors the radio matrix resolve('scan'): a
         host card (AC1200) does a ONE-SHOT `iw` scan straight into the network list
         (no GPS, no wardrive, nothing saved); otherwise the ESP32 runs its streaming
         scan. The caller clears the old list first. This is what lets the host card
-        'just scan' instead of only wardriving."""
+        'just scan' instead of only wardriving. Returns True when a scan actually
+        started, False when it was refused (the caller must NOT show 'running' then)."""
         route = self._radio.resolve("scan") if self._radio is not None else "esp32"
         if route == "host":
             why = self._scan_once_host()
             if not why:
-                return
+                return True
             # couldn't start on the host card: fall back to the ESP32 if there is one
             # and the player did not explicitly pin a card; else say why and stop.
             if self._radio is not None and (not self._radio.has_esp32() or self._radio.host_card):
                 self.set_status("Scan not started: %s" % why)
                 self._term("[host-wifi] scan: %s" % why, "warn")
-                return
+                return False
             self._term("[host-wifi] %s - scan goes to the ESP32" % why, "warn")
         self.set_mode("scan")
         self.send("scan_networks")
+        return True
 
     def _net_from_iw(self, e: dict, index: int):
         """One parsed `iw scan` entry -> an app_state.Network (same shape the ESP32
@@ -2946,12 +2964,18 @@ class Backend:
                 try:
                     r = subprocess.run([host_wifi._sys_tool("iw"), "dev", iface, "scan"],
                                        capture_output=True, text=True, timeout=20)
-                    for e in host_wifi.parse_iw_scan(r.stdout):
-                        if self.state is not None:
-                            self.state.networks.append(self._net_from_iw(e, n))
-                        n += 1
-                    self.set_status("Scan once: %d networks (%s, not saved)" % (n, iface))
-                    self._term("[host-wifi] scan once: %d networks on %s" % (n, iface), "ok")
+                    # a non-zero `iw` with no output is a real failure, not "0 networks"
+                    if r.returncode != 0 and not (r.stdout or "").strip():
+                        self._term("[host-wifi] scan once: iw exited %d: %s"
+                                   % (r.returncode, (r.stderr or "").strip()[:80]), "warn")
+                        self.set_status("Scan once failed (%s)" % iface)
+                    else:
+                        for e in host_wifi.parse_iw_scan(r.stdout):
+                            if self.state is not None:
+                                self.state.networks.append(self._net_from_iw(e, n))
+                            n += 1
+                        self.set_status("Scan once: %d networks (%s, not saved)" % (n, iface))
+                        self._term("[host-wifi] scan once: %d networks on %s" % (n, iface), "ok")
                 except Exception as exc:
                     self._term("[host-wifi] scan once failed: %s" % exc, "warn")
                 finally:
@@ -2961,7 +2985,14 @@ class Backend:
                     self._host_scan_busy = False
                     claim.release()
 
-            threading.Thread(target=_run, daemon=True).start()
+            try:
+                threading.Thread(target=_run, daemon=True).start()
+            except Exception:
+                # the worker never ran, so release the lease + clear the flag here or
+                # the card stays claimed and no scan can start again
+                self._host_scan_busy = False
+                claim.release()
+                raise
             return ""
         except Exception as exc:
             self._term("[host-wifi] scan once: %s" % exc, "warn")
