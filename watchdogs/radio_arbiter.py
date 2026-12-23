@@ -105,7 +105,7 @@ class RadioArbiter:
     is a dict from radio_detect.detect(); pass a fresh one when hardware changes."""
 
     def __init__(self, detect: dict = None):
-        self.detect = detect or {"esp32": "", "host_wifi": [], "both": False}
+        self.detect = detect or {"esp32": "", "host_wifi": [], "host_ble": "", "both": False}
         self.matrix = {c: "auto" for c in CAPS}
         self.host_card = None                # preferred host card identity (see match_host)
         self._state_lock = threading.Lock()  # the in-memory state is the truth (never blocks on disk)
@@ -343,9 +343,19 @@ class RadioArbiter:
                       else "preferred %s is not plugged in" % what)
 
     def has_host(self) -> bool:
-        """A host card is present (a preference that cannot be met does NOT turn the
-        matrix over to the ESP32 - the host scan refuses with the reason instead)."""
+        """A host Wi-Fi card is present (a preference that cannot be met does NOT turn
+        the matrix over to the ESP32 - the host scan refuses with the reason instead)."""
         return bool(self.detect.get("host_wifi"))
+
+    def has_host_ble(self) -> bool:
+        """The host's own Bluetooth controller (CM5 BlueZ) is present. Independent of
+        any Wi-Fi card, so host BLE is available on a bare uConsole."""
+        return bool(self.detect.get("host_ble"))
+
+    def _host_available(self, cap: str) -> bool:
+        """Is the HOST backend for this capability present? BLE uses the CM5's own
+        Bluetooth adapter; every other capability uses a host Wi-Fi card."""
+        return self.has_host_ble() if cap == "ble" else self.has_host()
 
     def set(self, cap: str, choice: str):
         if cap in CAPS and choice in CHOICES:
@@ -360,7 +370,8 @@ class RadioArbiter:
         if cap not in CAPS:
             return ""
         order = [c for c in CHOICES
-                 if c == "auto" or (c == "esp32" and self.has_esp32()) or (c == "host" and self.has_host())]
+                 if c == "auto" or (c == "esp32" and self.has_esp32())
+                 or (c == "host" and self._host_available(cap))]
         if not order:
             return self.matrix[cap]
         with self._state_lock:
@@ -377,16 +388,19 @@ class RadioArbiter:
         if cap not in CAPS:
             return "esp32" if self.has_esp32() else ""
         choice = self.matrix.get(cap, "auto")
+        host_ok = self._host_available(cap)
         if choice == "esp32":
-            return "esp32" if self.has_esp32() else ("host" if self.has_host() else "")
+            return "esp32" if self.has_esp32() else ("host" if host_ok else "")
         if choice == "host":
-            if self.host_card:               # the player chose a card: refuse, never swap radios
+            # a pinned Wi-Fi card means 'this card or nothing' (never swap radios);
+            # it does not apply to BLE, which has no card to pin (CM5 adapter only)
+            if cap != "ble" and self.host_card:
                 return "host"
-            return "host" if self.has_host() else ("esp32" if self.has_esp32() else "")
-        # auto: ESP32 is primary, the host card is the fallback / second radio
+            return "host" if host_ok else ("esp32" if self.has_esp32() else "")
+        # auto: ESP32 is primary, the host backend is the fallback / second radio
         if self.has_esp32():
             return "esp32"
-        return "host" if self.has_host() else ""
+        return "host" if host_ok else ""
 
     def uses_host(self) -> bool:
         """True if any capability currently resolves to the host card."""
@@ -397,6 +411,7 @@ class RadioArbiter:
         out = []
         for c in CAPS:
             valid = ["auto"] + [r for r in ("esp32", "host")
-                                if (r == "esp32" and self.has_esp32()) or (r == "host" and self.has_host())]
+                                if (r == "esp32" and self.has_esp32())
+                                or (r == "host" and self._host_available(c))]
             out.append((c, CAP_LABEL[c], self.matrix[c], self.resolve(c), valid))
         return out

@@ -133,11 +133,26 @@ def host_wifi_ifaces() -> list:
     return out
 
 
+def host_ble_adapter(sysdir: str = "/sys/class/bluetooth") -> str:
+    """Name of the host's own Bluetooth controller (e.g. 'hci0'), or '' if none.
+    This is the CM5's built-in adapter and is INDEPENDENT of any Wi-Fi card, so host
+    BLE can run on a bare uConsole. Reads sysfs only - no subprocess, no D-Bus."""
+    try:
+        for name in sorted(os.listdir(sysdir)):
+            if name.startswith("hci"):
+                return name
+    except OSError:
+        pass
+    return ""
+
+
 def detect() -> dict:
-    """{'esp32': '<port>'|'', 'host_wifi': [iface dicts], 'both': bool}."""
+    """{'esp32': '<port>'|'', 'host_wifi': [iface dicts], 'host_ble': '<hciN>'|'',
+    'both': bool}. host_ble is the CM5 Bluetooth controller, separate from host_wifi."""
     esp = esp32_present()
     host = host_wifi_ifaces()
-    return {"esp32": esp, "host_wifi": host, "both": bool(esp and host)}
+    return {"esp32": esp, "host_wifi": host, "host_ble": host_ble_adapter(),
+            "both": bool(esp and host)}
 
 
 def summary(d=None) -> str:
