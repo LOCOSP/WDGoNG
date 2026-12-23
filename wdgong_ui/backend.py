@@ -2781,14 +2781,15 @@ class Backend:
                 why = self._start_host_ble_scan()
                 if not why:
                     host_src.append("BLE host")
-                elif not self._radio.has_esp32():
-                    self._term("[host-ble] BLE not started: %s" % why, "warn")
-                    self.set_status("Wardrive not started: %s" % why)
-                    if not host_src and not serial_bands:
-                        return
                 else:
-                    self._term("[host-ble] %s - BLE goes to the ESP32" % why, "warn")
-                    serial_bands += ["ble"]
+                    # host BLE did not start (bleak/BlueZ, or the adapter still releasing
+                    # after a stop): report it and do NOT reroute BLE to the ESP32 node.
+                    # Rerouting behind the player's back is the conscious no-fallback
+                    # decision for experimental host BLE. Wi-Fi / other sources in an
+                    # 'all' wardrive are untouched; a bt-only wardrive ends via the
+                    # 'nothing started' guard below.
+                    self._term("[host-ble] BLE not started: %s" % why, "warn")
+                    self.set_status("Wardrive BLE not started: %s" % why)
             elif self._radio is None or self._radio.has_esp32():
                 serial_bands += ["ble"]
 
