@@ -2917,9 +2917,11 @@ class Backend:
             from watchdogs.host_ble import HostBle
             self.drain_ble_events()                        # clear a finished scanner first
             if self._host_ble is not None:
-                # a scanner still owns hci0 (running, or stopping and not yet confirmed
-                # down): never start a second one on the same adapter
-                if self._host_ble.running():
+                # a scanner still owns hci0: never start a second one on the same adapter.
+                # Only a genuinely-scanning one (alive AND not asked to stop) is treated as
+                # an idempotent re-request; one that was asked to stop - whose thread may
+                # still be alive winding down - is 'releasing', NOT active.
+                if self._host_ble.running() and not self._host_ble.stopping():
                     return ""                              # already scanning (idempotent)
                 return "BLE adapter still releasing hci0"  # stopping; retry shortly
             self._pause_ble_prox()

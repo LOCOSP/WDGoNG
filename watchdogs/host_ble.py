@@ -92,6 +92,11 @@ class HostBle:
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    def stopping(self) -> bool:
+        """True once stop() was requested. The thread can still be alive (winding the
+        scanner down), so callers must not treat a stopping scanner as available."""
+        return self._stop.is_set()
+
     # -- internals ----------------------------------------------------------
     def _run(self) -> None:
         self.scanning = True
