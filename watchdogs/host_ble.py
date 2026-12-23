@@ -28,9 +28,9 @@ from . import wigle
 # logs fresh GPS positions (like the ~4 s host-WiFi cadence) without flooding on
 # every advertisement packet.
 _REEMIT_S = 8.0
-# Hard cap on the dedup map; past it we drop entries older than _REEMIT_S (those
-# would re-emit on the next sighting anyway), so a long wardrive with rotating
-# BLE addresses cannot grow memory without bound.
+# Hard cap on the dedup map; at the cap each NEW address evicts the oldest-inserted
+# one in O(1), so a long wardrive with rotating BLE addresses (RPA) cannot grow
+# memory without bound and the callback never scans the whole map.
 _LAST_CAP = 1024
 
 
@@ -53,9 +53,10 @@ class HostBle:
     msg(text, level):   terminal line (optional).
     on_exit(why):       called when the scan thread ends ('' = clean stop).
 
-    start() launches the thread but does NOT confirm the scanner came up; wait on
-    wait_ready() for that (it returns False with .error set if BlueZ/bleak failed),
-    so the backend can fall back to the ESP32 instead of reporting a dead scan.
+    start() launches the thread and returns at once (no UI stall). If BlueZ/bleak
+    fail to come up the thread ends and on_exit(why) fires with the reason, so the
+    backend can log it and release hci0 without blocking the game loop. `.started`
+    becomes True only once the scanner is genuinely up.
     """
 
     def __init__(self, on_row, msg=None, on_exit=None):
@@ -63,7 +64,7 @@ class HostBle:
         self._msg = msg or (lambda *a, **k: None)
         self._on_exit = on_exit or (lambda *a, **k: None)
         self._stop = threading.Event()
-        self._ready = threading.Event()     # set once the scanner is actually up
+        self.started = False                # True ONLY after scanner.start() succeeded
         self.error = ""                     # why the scanner failed to come up
         self._thread = None
         self._last = {}                     # address -> last-emit monotonic time (TTL dedup)
@@ -73,27 +74,20 @@ class HostBle:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
-        self._ready.clear()
+        self.started = False
         self.error = ""
         self._last.clear()
         self._thread = threading.Thread(target=self._run, name="host-ble", daemon=True)
         self._thread.start()
 
-    def wait_ready(self, timeout: float = 3.0) -> bool:
-        """Block until the scanner is up (True) or the thread failed/timed out
-        (False; see .error). Lets the caller confirm BLE really started."""
-        if self._ready.wait(timeout):
-            return True
-        # thread already dead without readiness -> a start failure
-        return False
-
     def stop(self) -> None:
-        """Signal stop and BLOCK until the scan thread has torn the scanner down
-        (so on_exit / prox_resume has run before a new scan can start)."""
+        """Signal stop and briefly join the scan thread so its on_exit (which
+        resumes the proximity peer) runs before the caller starts anything new.
+        Bounded join: the daemon thread exits on its own if it overruns."""
         self._stop.set()
         t = self._thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=3.0)
+            t.join(timeout=1.5)
 
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
@@ -110,27 +104,22 @@ class HostBle:
             self._msg("[host-ble] %s" % exc, "warn")
         finally:
             self.scanning = False
-            self._ready.set()                    # unblock wait_ready() either way
             try:
                 self._on_exit(why)
             except Exception:
                 pass
-
-    def _prune_last(self, now: float) -> None:
-        # entries older than _REEMIT_S would re-emit on the next sighting anyway,
-        # so dropping them changes nothing but bounds memory.
-        for a in [a for a, t in self._last.items() if now - t >= _REEMIT_S]:
-            self._last.pop(a, None)
 
     def _emit(self, address: str, name: str, rssi) -> None:
         addr = (address or "").upper()
         if not addr:
             return
         now = time.monotonic()
-        if len(self._last) > _LAST_CAP:
-            self._prune_last(now)
-        if now - self._last.get(addr, 0.0) < _REEMIT_S:
-            return
+        prev = self._last.get(addr)
+        if prev is not None and now - prev < _REEMIT_S:
+            return                                   # seen recently: suppress
+        if prev is None and len(self._last) >= _LAST_CAP:
+            # bound memory: evict the oldest-inserted address in O(1)
+            self._last.pop(next(iter(self._last)), None)
         self._last[addr] = now
         try:
             self._on_row(ble_wigle_row(addr, name, rssi,
@@ -157,7 +146,7 @@ class HostBle:
 
         scanner = BleakScanner(detection_callback=cb)
         await scanner.start()
-        self._ready.set()                        # scanner is genuinely up now
+        self.started = True                      # scanner is genuinely up now
         try:
             while not self._stop.is_set():
                 await asyncio.sleep(0.3)

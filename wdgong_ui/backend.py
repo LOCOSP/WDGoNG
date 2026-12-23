@@ -230,6 +230,7 @@ class Backend:
             self._radio_boot_msg = ""
         self._host_wifi = None          # watchdogs.host_wifi.HostWifi, built on demand
         self._host_ble = None           # watchdogs.host_ble.HostBle (CM5 BlueZ BLE wardrive)
+        self._ble_prox_paused = False   # we paused the proximity peer for a host BLE scan
         # Host Wi-Fi card ownership (multi-card M2): every function that changes a
         # card's mode/channel holds the WHOLE phy (in-process lease + system flock).
         self._mon = None                # watchdogs.monitor_cards.MonitorSession
@@ -2789,6 +2790,12 @@ class Backend:
             elif self._radio is None or self._radio.has_esp32():
                 serial_bands += ["ble"]
 
+        # Nothing came up on any radio: do NOT mark a wardrive as running (that would
+        # make is_wardrive_serial() lie and leave a STOP that stops nothing).
+        if not serial_bands and not host_src:
+            self._term("[wardrive] not started: no radio available", "warn")
+            self.set_status("Wardrive not started: no radio")
+            return
         # --- the ESP32 node streams whatever bands the host did not take ----
         if serial_bands:
             self.send("set_wardrive_bands " + ",".join(serial_bands))
@@ -2800,7 +2807,7 @@ class Backend:
             bits.append(" + ".join(host_src))
         if serial_bands:
             bits.append("node %s" % ",".join(serial_bands))
-        self.set_status("Wardrive %s - %s" % (kind, " / ".join(bits) if bits else "nothing started"))
+        self.set_status("Wardrive %s - %s" % (kind, " / ".join(bits)))
 
     def _start_host_wifi_scan(self) -> str:
         """Begin a Wi-Fi scan/wardrive on the host card, feeding the normal ingest.
@@ -2848,53 +2855,63 @@ class Backend:
             self._term("[host-wifi] could not start: %s" % exc, "warn")
             return str(exc)
 
-    def _start_host_ble_scan(self) -> str:
-        """Begin a BLE wardrive on the uConsole's OWN Bluetooth (CM5 BlueZ), feeding the
-        same ingest Wi-Fi uses. Pauses the proximity peer to free hci0. Returns '' when
-        started, else why not. EXPERIMENTAL: needs on-hardware validation (hci0 is shared
-        with the watch / BLE-HID / RACE / proximity)."""
-        try:
-            from watchdogs.host_ble import HostBle
-            if self._host_ble is not None and self._host_ble.running():
-                return ""                                  # already scanning
-            # free hci0 from the proximity peer; Watch/BLE-HID/RACE are mutually
-            # exclusive (one radio), so if one holds the adapter the scan finds nothing
+    def _pause_ble_prox(self) -> None:
+        """Pause the proximity peer to free hci0 for a host BLE scan. Idempotent:
+        a second call is a no-op, so pause/resume can never get out of balance."""
+        if not getattr(self, "_ble_prox_paused", False):
+            self._ble_prox_paused = True
             try:
                 self.prox_pause()
             except Exception:
                 pass
-            try:
-                hb = HostBle(
-                    on_row=lambda row, bt: self._ingest_wardrive_row(row, bt),
-                    msg=lambda t, l="raw": self._term(t, l),
-                    on_exit=lambda why="": self.prox_resume())
-                hb.start()
-            except Exception:
-                try:
-                    self.prox_resume()
-                except Exception:
-                    pass
-                raise
-            # Confirm the scanner actually came up (bleak/BlueZ present, adapter free)
-            # before claiming success - otherwise an 'all' wardrive would show BLE
-            # running with no data and never fall back to the ESP32. hb.stop() joins,
-            # and its on_exit resumes the proximity peer we paused.
-            if not hb.wait_ready(3.0) or hb.error or not hb.running():
-                why = hb.error or "BLE scanner did not start"
-                try:
-                    hb.stop()
-                except Exception:
-                    pass
-                self._term("[host-ble] %s" % why, "warn")
-                return why
-            self._host_ble = hb
-            self._term("[host-ble] BLE wardrive on the host adapter (experimental)", "ok")
-            return ""
-        except Exception as exc:
+
+    def _resume_ble_prox(self) -> None:
+        """Give hci0 back to the proximity peer. Idempotent (see _pause_ble_prox),
+        so a double resume - the exit callback plus an explicit stop - is harmless."""
+        if getattr(self, "_ble_prox_paused", False):
+            self._ble_prox_paused = False
             try:
                 self.prox_resume()
             except Exception:
                 pass
+
+    def _host_ble_exited(self, why: str = "") -> None:
+        """The host BLE scan thread ended (clean stop or a failed start). Resume the
+        proximity peer and drop the handle. Called from the scanner thread, so it only
+        clears the slot once that scanner is really down."""
+        if why:
+            self._term("[host-ble] stopped: %s" % why, "warn")
+        self._resume_ble_prox()
+        hb = self._host_ble
+        if hb is not None and not hb.running():
+            self._host_ble = None
+
+    def _start_host_ble_scan(self) -> str:
+        """Begin a BLE wardrive on the uConsole's OWN Bluetooth (CM5 BlueZ), feeding the
+        same ingest Wi-Fi uses. Pauses the proximity peer to free hci0. Non-blocking:
+        starts the scanner thread and returns at once; if BlueZ/bleak fail to come up,
+        _host_ble_exited logs it and releases hci0 without stalling the game loop.
+        EXPERIMENTAL: needs on-hardware validation (hci0 is shared with the watch /
+        BLE-HID / RACE / proximity). Returns '' when the thread launched, else why not."""
+        try:
+            from watchdogs.host_ble import HostBle
+            if self._host_ble is not None and self._host_ble.running():
+                return ""                                  # already scanning
+            self._pause_ble_prox()
+            try:
+                hb = HostBle(
+                    on_row=lambda row, bt: self._ingest_wardrive_row(row, bt),
+                    msg=lambda t, l="raw": self._term(t, l),
+                    on_exit=lambda why="": self._host_ble_exited(why))
+                hb.start()
+            except Exception:
+                self._resume_ble_prox()
+                raise
+            self._host_ble = hb
+            self._term("[host-ble] BLE wardrive on the host adapter (experimental)", "ok")
+            return ""
+        except Exception as exc:
+            self._resume_ble_prox()
             self._term("[host-ble] could not start: %s" % exc, "warn")
             return str(exc)
 
@@ -2906,6 +2923,11 @@ class Backend:
         'just scan' instead of only wardriving. Returns True when a scan actually
         started, False when it was refused (the caller must NOT show 'running' then)."""
         route = self._radio.resolve("scan") if self._radio is not None else "esp32"
+        if route == "":
+            # no radio resolves for a scan at all - do not pretend one started
+            self.set_status("Scan not started: no radio")
+            self._term("[scan] no radio available", "warn")
+            return False
         if route == "host":
             why = self._scan_once_host()
             if not why:
@@ -2974,8 +2996,15 @@ class Backend:
                             if self.state is not None:
                                 self.state.networks.append(self._net_from_iw(e, n))
                             n += 1
-                        self.set_status("Scan once: %d networks (%s, not saved)" % (n, iface))
-                        self._term("[host-wifi] scan once: %d networks on %s" % (n, iface), "ok")
+                        if r.returncode != 0:
+                            # partial result: iw errored but printed some BSSes - keep
+                            # them, but do not report it as a clean scan
+                            self._term("[host-wifi] scan once: %d networks, iw exited %d (partial)"
+                                       % (n, r.returncode), "warn")
+                            self.set_status("Scan once: %d networks (%s, partial)" % (n, iface))
+                        else:
+                            self.set_status("Scan once: %d networks (%s, not saved)" % (n, iface))
+                            self._term("[host-wifi] scan once: %d networks on %s" % (n, iface), "ok")
                 except Exception as exc:
                     self._term("[host-wifi] scan once failed: %s" % exc, "warn")
                 finally:
