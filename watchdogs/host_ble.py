@@ -99,7 +99,7 @@ class HostBle:
         try:
             asyncio.run(self._scan())
         except Exception as exc:                 # bleak/BlueZ missing, adapter busy...
-            why = str(exc)
+            why = str(exc) or exc.__class__.__name__   # never empty -> a clean stop is why==''
             self.error = why
             self._msg("[host-ble] %s" % exc, "warn")
         finally:

@@ -231,6 +231,7 @@ class Backend:
         self._host_wifi = None          # watchdogs.host_wifi.HostWifi, built on demand
         self._host_ble = None           # watchdogs.host_ble.HostBle (CM5 BlueZ BLE wardrive)
         self._ble_prox_paused = False   # we paused the proximity peer for a host BLE scan
+        self._ble_events = collections.deque()   # (hb, why) from scan threads; drained on the UI thread
         # Host Wi-Fi card ownership (multi-card M2): every function that changes a
         # card's mode/channel holds the WHOLE phy (in-process lease + system flock).
         self._mon = None                # watchdogs.monitor_cards.MonitorSession
@@ -1024,6 +1025,7 @@ class Backend:
             return
         if getattr(self, "_radio_boot_pending", False):
             self._radio_boot()                 # recovery threads could not start yet: retry
+        self.drain_ble_events()                # handle host BLE scan-thread exits here (UI thread)
         self._adsb_rx_log()
         self._mc_auto_advert_pump()            # periodic MeshCore self-advert (if enabled)
         if self.serial and self.serial.is_open:
@@ -2875,20 +2877,32 @@ class Backend:
             except Exception:
                 pass
 
+    def drain_ble_events(self) -> None:
+        """Process host BLE scan-thread exits on the UI thread (called from poll() and
+        after an explicit stop). The scan thread only enqueues (hb, why); all state
+        changes happen here, single-threaded, so start/stop/exit never race."""
+        while self._ble_events:
+            try:
+                hb, why = self._ble_events.popleft()
+            except IndexError:
+                break
+            self._host_ble_exited(hb, why)
+
     def _host_ble_exited(self, hb, why: str = "") -> None:
-        """The host BLE scan thread `hb` ended (clean stop or a failed start). Only the
-        CURRENT owner of hci0 may release it and touch wardrive state: a superseded
-        scanner that finishes late (fast stop -> start) must not resume proximity the
-        new scan still needs, nor clear the new handle. Runs in the scanner thread."""
+        """A host BLE scan thread `hb` ended (clean stop or a failed start). Runs ONLY on
+        the UI thread via drain_ble_events, so there is no cross-thread race. Only the
+        CURRENT owner of hci0 acts: a superseded scanner that finished late (fast stop ->
+        start) must not resume the proximity peer the new scan needs, nor drop its handle."""
         if why:
             self._term("[host-ble] stopped: %s" % why, "warn")
         if self._host_ble is not None and self._host_ble is not hb:
             return                                         # a newer scan owns hci0 now
         self._resume_ble_prox()
         self._host_ble = None
-        # the BLE source died: reflect it in the wardrive state so the UI does not show
-        # a 'running' wardrive with nothing behind it. Wi-Fi / node sources keep running.
-        if why and self._wardrive_serial == "bt" and not self._wardrive_node and self._host_wifi is None:
+        # the BLE source died: if it was the ONLY live source, reflect it in the wardrive
+        # state so the UI does not show a 'running' wardrive with nothing behind it.
+        # Wi-Fi / node sources (e.g. an 'all' wardrive) keep the wardrive running.
+        if why and self._wardrive_serial and not self._wardrive_node and self._host_wifi is None:
             self._wardrive_serial = None
             self.set_status("Wardrive stopped: BLE source failed")
 
@@ -2907,9 +2921,11 @@ class Backend:
             hb = HostBle(
                 on_row=lambda row, bt: self._ingest_wardrive_row(row, bt),
                 msg=lambda t, l="raw": self._term(t, l))
-            # bind the exit callback to THIS scanner's identity, and register the handle
-            # BEFORE start() so a fast-failing thread's on_exit always sees its owner.
-            hb._on_exit = lambda why="", _hb=hb: self._host_ble_exited(_hb, why)
+            # The scan thread only ENQUEUES its exit (hb + why); drain_ble_events handles
+            # it on the UI thread. Tagging the event with THIS scanner's identity lets the
+            # drainer ignore a superseded scanner that finishes late. Register the handle
+            # BEFORE start() so the drainer always resolves ownership correctly.
+            hb._on_exit = lambda why="", _hb=hb: self._ble_events.append((_hb, why))
             self._host_ble = hb
             try:
                 hb.start()
@@ -3062,6 +3078,7 @@ class Backend:
             except Exception:
                 pass
             self._host_ble = None
+            self._resume_ble_prox()            # give hci0 back now, even if the thread overran
             stopped.append("BLE host")
         if self._wardrive_node:
             self.send("stop")
