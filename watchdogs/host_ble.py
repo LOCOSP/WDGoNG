@@ -118,7 +118,8 @@ class HostBle:
         if prev is not None and now - prev < _REEMIT_S:
             return                                   # seen recently: suppress
         if prev is None and len(self._last) >= _LAST_CAP:
-            # bound memory: evict the oldest-inserted address in O(1)
+            # bound memory: drop the oldest-inserted address (dict keeps insertion
+            # order) so the map never grows past the cap, even with all-fresh RPAs
             self._last.pop(next(iter(self._last)), None)
         self._last[addr] = now
         try:

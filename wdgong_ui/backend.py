@@ -2875,39 +2875,48 @@ class Backend:
             except Exception:
                 pass
 
-    def _host_ble_exited(self, why: str = "") -> None:
-        """The host BLE scan thread ended (clean stop or a failed start). Resume the
-        proximity peer and drop the handle. Called from the scanner thread, so it only
-        clears the slot once that scanner is really down."""
+    def _host_ble_exited(self, hb, why: str = "") -> None:
+        """The host BLE scan thread `hb` ended (clean stop or a failed start). Only the
+        CURRENT owner of hci0 may release it and touch wardrive state: a superseded
+        scanner that finishes late (fast stop -> start) must not resume proximity the
+        new scan still needs, nor clear the new handle. Runs in the scanner thread."""
         if why:
             self._term("[host-ble] stopped: %s" % why, "warn")
+        if self._host_ble is not None and self._host_ble is not hb:
+            return                                         # a newer scan owns hci0 now
         self._resume_ble_prox()
-        hb = self._host_ble
-        if hb is not None and not hb.running():
-            self._host_ble = None
+        self._host_ble = None
+        # the BLE source died: reflect it in the wardrive state so the UI does not show
+        # a 'running' wardrive with nothing behind it. Wi-Fi / node sources keep running.
+        if why and self._wardrive_serial == "bt" and not self._wardrive_node and self._host_wifi is None:
+            self._wardrive_serial = None
+            self.set_status("Wardrive stopped: BLE source failed")
 
     def _start_host_ble_scan(self) -> str:
         """Begin a BLE wardrive on the uConsole's OWN Bluetooth (CM5 BlueZ), feeding the
         same ingest Wi-Fi uses. Pauses the proximity peer to free hci0. Non-blocking:
         starts the scanner thread and returns at once; if BlueZ/bleak fail to come up,
-        _host_ble_exited logs it and releases hci0 without stalling the game loop.
-        EXPERIMENTAL: needs on-hardware validation (hci0 is shared with the watch /
-        BLE-HID / RACE / proximity). Returns '' when the thread launched, else why not."""
+        _host_ble_exited logs it, releases hci0 and drops the BLE wardrive source without
+        stalling the game loop. EXPERIMENTAL: needs on-hardware validation (hci0 is shared
+        with the watch / BLE-HID / RACE / proximity). Returns '' when the thread launched."""
         try:
             from watchdogs.host_ble import HostBle
             if self._host_ble is not None and self._host_ble.running():
                 return ""                                  # already scanning
             self._pause_ble_prox()
+            hb = HostBle(
+                on_row=lambda row, bt: self._ingest_wardrive_row(row, bt),
+                msg=lambda t, l="raw": self._term(t, l))
+            # bind the exit callback to THIS scanner's identity, and register the handle
+            # BEFORE start() so a fast-failing thread's on_exit always sees its owner.
+            hb._on_exit = lambda why="", _hb=hb: self._host_ble_exited(_hb, why)
+            self._host_ble = hb
             try:
-                hb = HostBle(
-                    on_row=lambda row, bt: self._ingest_wardrive_row(row, bt),
-                    msg=lambda t, l="raw": self._term(t, l),
-                    on_exit=lambda why="": self._host_ble_exited(why))
                 hb.start()
             except Exception:
+                self._host_ble = None
                 self._resume_ble_prox()
                 raise
-            self._host_ble = hb
             self._term("[host-ble] BLE wardrive on the host adapter (experimental)", "ok")
             return ""
         except Exception as exc:
