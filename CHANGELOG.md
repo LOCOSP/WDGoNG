@@ -12,6 +12,43 @@ minor versions.
 
 ---
 
+## [0.15.0] — 2026-12-23
+
+### Added
+
+- **Host WiFi card: scan once.** The plain **WiFi Scan** now honours the radio matrix. With an AC1200 (or any host card) routed to WiFi in **SYSTEM > Radio**, it runs a one-shot `iw` scan straight into the network list — SSID, channel, signal, security — with no wardrive and no GPS. The card is no longer limited to wardriving.
+- **BLE wardrive on the uConsole's own Bluetooth (experimental).** The BLE source can now be the CM5's own Bluetooth adapter (BlueZ) instead of only the ESP32 / an external node. Receive-only (it listens for advertisements, never connects or pairs), feeds the same live map + loot log. Set BLE → host in **SYSTEM > Radio**; it is flagged *experimental* and wants field reports, especially from AC1200 users.
+- **Discoverability for the radio matrix.** A map hint points you to **SYSTEM > Radio** when a host card is present but WiFi still runs on the ESP32, a subline on the Radio screen explains host-card routing, and the menu tips now say which radio each scan/wardrive uses and that GPS is optional.
+
+### Fixed
+
+- **Wardrive "all" no longer drops BLE when a host WiFi card is used.** Selecting the host card for WiFi used to make an *all-bands* wardrive return before the BLE source ever started; WiFi and BLE are now routed independently and both run.
+- **Stopping a wardrive now stops every source.** A mixed (host card + ESP32 node) wardrive could leave the ESP32 node streaming after STOP; the stop now tears down the host WiFi scanner, the host BLE scanner and the node together.
+
+### Notes
+
+- Default behaviour is unchanged for a setup with only an ESP32 / node: WiFi and BLE scan and wardrive exactly as before. The new paths engage only when you route a function to a host card in SYSTEM > Radio.
+
+---
+
+## [0.14.0] — 2026-12-22
+
+### Added
+
+- **Quansheng UV-K5 radio companion (receive-only).** A UV-K5 on the WDGWARS firmware, plugged into the programming cable, turns the game into a receive-only companion: a **VFO** with a live S-meter and band presets, a 2 m **spectrum scanner**, an **APRS** station list that drops heard stations on the map, and a received message/bulletin feed. Remote-tune from the game; the game also mirrors a tune made on the radio. Nothing is transmitted — the cable session is receive-only by design.
+- **APRS compose form (preview only).** Message / bulletin / status frames with a live **TNC2 preview** and callsign validation; **SEND** stays disabled on purpose (groundwork for a future callsign + transmit-capable firmware), so it never keys the radio.
+- **Honeycomb map aggregation** for dense loot fields: nearby captures bin into wall-sharing hexagons, with an AUTO mode for dense fields. **[M]** toggles the loot layer.
+
+### Changed
+
+- **Map performance.** raylib buffer reuse, cached hex geometry, and an incremental cluster index — O(visible) instead of O(all ~17k points) — so a large loot history no longer stalls the map.
+
+### Security
+
+- **Hardened the UV-K5 receive parser against untrusted input**: bounded reassembly buffer, clamped sweep counts, overflow-safe frequency/position decoding, a hard station cap with oldest-eviction, and a decoder that never raises. No transmit path, no secrets — both verified.
+
+---
+
 ## [0.13.3] — 2026-12-07
 
 ### Fixed
