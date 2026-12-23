@@ -470,16 +470,33 @@ def fleet_line(raw: bytes, label: str = "") -> str:
 
 
 def parse_fleet_line(line: str):
-    """-> (raw16, label, "") on success or (None, "", reason)."""
+    """-> (raw16, label, "") on success or (None, "", reason).
+
+    Tolerant of what a human reads off a phone and types onto a uConsole (no camera,
+    no shared clipboard): the WDGFLEET1 prefix is optional and case-insensitive, a
+    bare 32-hex key is accepted, and spaces / dashes / underscores inside the hex are
+    ignored (people type the key in groups). A ':' is the label delimiter, never a hex
+    separator. A short hex (the 8-char fingerprint the phone shows most prominently)
+    gets a pointed hint instead of a bare length error."""
     import re
     s = (line or "").strip()
-    if not s.startswith(FLEET_LINE_PREFIX):
-        return None, "", "not a WDGFLEET1 line"
-    body = s[len(FLEET_LINE_PREFIX):]
-    hexpart, _, label = body.partition(":")
-    hexpart = hexpart.strip().lower()
-    if len(hexpart) != 2 * WDG_KEY_LEN or not re.fullmatch(r"[0-9a-f]+", hexpart):
-        return None, "", "key must be 32 hex chars"
+    # strip an optional 'WDGFLEET1' prefix (any case) and the separator after it
+    m = re.match(r"(?i)\s*WDGFLEET1\s*:?\s*", s)
+    body = s[m.end():] if m else s
+    hexpart, _, label = body.partition(":")             # ':' delimits the label
+    # drop space/dash/underscore grouping only - NOT \s, so a stray newline (two keys
+    # pasted together) stays non-hex and is rejected rather than silently joined
+    hexpart = re.sub(r"[ _-]", "", hexpart).lower()
+    label = label.strip()
+    if not hexpart:
+        return None, "", "no key in that line"
+    if len(hexpart) != 2 * WDG_KEY_LEN:
+        hint = ""
+        if re.fullmatch(r"[0-9a-f]{8}", hexpart) or re.fullmatch(r"[0-9a-f]{16}", hexpart):
+            hint = " - that looks like the fingerprint, not the key (scan the QR, or type the full WDGFLEET1 line)"
+        return None, "", "key must be 32 hex chars%s" % hint
+    if not re.fullmatch(r"[0-9a-f]+", hexpart):
+        return None, "", "key has non-hex characters"
     if label and not re.fullmatch(r"[A-Za-z0-9 _-]{0,24}", label):
         return None, "", "bad label"
     return bytes.fromhex(hexpart), label, ""

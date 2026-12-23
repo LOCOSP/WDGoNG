@@ -12,6 +12,14 @@ minor versions.
 
 ---
 
+## [0.15.2] — 2026-12-23
+
+### Fixed
+
+- **Fleet key import now accepts what you can read off a phone.** A uConsole has no camera and no shared clipboard with a phone, so a player types the key by hand — but the phone's export screen only showed the QR code and the 8-character *fingerprint*, which looks like a key and is not one. Typing the fingerprint gave a bare "key must be 32 hex chars". Import now accepts the bare 32-hex key with or without the `WDGFLEET1:` prefix (any case), ignores space/dash grouping, and when the value looks like the fingerprint (8 or 16 hex) it says so instead of a plain length error. (Reported as #16.) The companion phone apps are being updated to also show the full `WDGFLEET1` line as readable text.
+
+---
+
 ## [0.15.1] — 2026-12-23
 
 ### Fixed

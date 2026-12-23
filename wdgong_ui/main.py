@@ -380,7 +380,7 @@ MENU_DESC = {
     "WDGWars Chat": "WDGWars chat over Reticulum/LXMF (game).",
     "WDGWars Sync": "Upload wardriving/ADS-B/MeshCore loot to the WDGWars portal.",
     "Cluster Wardrive": "XIAO acts as ESP-NOW core for a node fleet; streams fleet hits over serial.",
-    "Import Fleet Key": "Join an existing fleet: type/paste a WDGFLEET1 line (from a Marauder/CZ/phone QR) or put it in ~/.wdgo/fleet_import.txt.",
+    "Import Fleet Key": "Join an existing fleet: type/paste the WDGFLEET1 line or its bare 32-hex key (from a Marauder/CZ/phone), or put it in ~/.wdgo/fleet_import.txt. NOTE: the 'Fingerprint' the phone shows is NOT the key - you need the full 32-hex line behind its QR / COPY LINE.",
     "WDGWars Pair": "Link this device to your WDGWars account with a short code (no 64-hex key typing).",
     "Flipper Zero": "Drive a Flipper Zero (SubGHz, NFC, Device Info).",
     "ADS-B Radar": "Track aircraft via RTL-SDR (dump1090, 1090 MHz).",
