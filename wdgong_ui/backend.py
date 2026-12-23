@@ -216,6 +216,7 @@ class Backend:
         self._host_scan_busy = False    # a one-shot host-card `iw` scan is running
         self._wardrive = None           # "scan_networks"/"scan_bt" => host-loop wardriving (legacy)
         self._wardrive_serial = None    # "wifi"/"bt"/"all" => firmware serial-wardrive streaming
+        self._wardrive_node = False     # the ESP32 node is streaming a wardrive right now
         self._wd_seen = set()           # (MAC, Type) seen this loot session (live new-detection + XP gate)
         # radios: ESP32 (serial) and/or a host Wi-Fi card (AC1200). The matrix routes
         # each Wi-Fi function to a radio; with one radio present it all resolves to it.
@@ -228,6 +229,7 @@ class Backend:
             self._radio = None
             self._radio_boot_msg = ""
         self._host_wifi = None          # watchdogs.host_wifi.HostWifi, built on demand
+        self._host_ble = None           # watchdogs.host_ble.HostBle (CM5 BlueZ BLE wardrive)
         # Host Wi-Fi card ownership (multi-card M2): every function that changes a
         # card's mode/channel holds the WHOLE phy (in-process lease + system flock).
         self._mon = None                # watchdogs.monitor_cards.MonitorSession
@@ -1274,6 +1276,8 @@ class Backend:
         try:
             if self._host_wifi is not None:
                 self._host_wifi.stop()
+            if self._host_ble is not None:
+                self._host_ble.stop()
         except Exception:
             pass
         # a LoRa rail write already in flight finishes now, BEFORE the quit: from
@@ -2728,40 +2732,75 @@ class Backend:
     # ---- firmware serial-wardrive (node streams, host tags GPS) -----------
     def start_wardrive_serial(self, kind: str) -> None:
         """Start a continuous wardrive. kind: 'wifi'|'bt'|'all'. The radio matrix picks
-        the source: the ESP32 node (promiscuous sweep streamed over serial) or a host
-        Wi-Fi card (periodic scan). Either way the host stamps GPS + time and the same
+        each source INDEPENDENTLY: Wi-Fi from the ESP32 node or a host card, BLE from the
+        ESP32 node or the uConsole's own Bluetooth. In 'all' both run at once (the node
+        streams only the bands the host did not take). The host stamps GPS + time and the same
         ingest writes wardriving.csv."""
         self.ensure_session()
         self.ensure_gps("Wardrive")
-        if kind != "bt" and self._radio is not None and self._radio.matrix.get("wardrive") == "host":
-            try:                                  # the player chose the host card: look again now
-                from watchdogs import radio_detect
-                self._radio.detect = dict(self._radio.detect, host_wifi=radio_detect.host_wifi_ifaces())
-            except Exception:
-                pass
-        if kind != "bt" and self._radio is not None and self._radio.resolve("wardrive") == "host":
-            why = self._start_host_wifi_scan()
-            if not why:
-                self._wardrive_serial = kind
-                self.set_status("Wardrive %s - host card (%s)" % (
-                    kind, getattr(self._host_wifi, "iface", "") or self._radio.host_iface()))
-                return
-            if not self._radio.has_esp32() or self._radio.host_card:
-                # no ESP32, or the player chose a card (missing / busy): say so, never
-                # move the wardrive to another radio behind their back
-                self._term("[host-wifi] wardrive not started: %s" % why, "warn")
-                self.set_status("Wardrive not started: %s" % why)
-                return
-            self._term("[host-wifi] %s - wardrive goes to the ESP32" % why, "warn")
+        want_wifi = kind in ("wifi", "all")
+        want_bt = kind in ("bt", "all")
         # _wd_seen is NOT reset here: it lives as long as the loot session (reset in
         # ensure_session), so restarting a wardrive or a parallel source (cluster,
         # host card) does not re-award XP or re-count APs already seen this session.
-        bands = {"wifi": "wifi24,wifi5", "bt": "ble",
-                 "all": "wifi24,wifi5,ble"}.get(kind, "wifi24,wifi5,ble")
-        self.send("set_wardrive_bands " + bands)
-        self.send("start_wardrive_serial")
+        serial_bands = []                         # bands the ESP32 node must still stream
+        host_src = []                             # host sources we actually started
+
+        # --- Wi-Fi source: host card or the ESP32 node ----------------------
+        if want_wifi:
+            if self._radio is not None and self._radio.matrix.get("wardrive") == "host":
+                try:                              # the player chose the host card: look again now
+                    from watchdogs import radio_detect
+                    self._radio.detect = dict(self._radio.detect, host_wifi=radio_detect.host_wifi_ifaces())
+                except Exception:
+                    pass
+            if self._radio is not None and self._radio.resolve("wardrive") == "host":
+                why = self._start_host_wifi_scan()
+                if not why:
+                    host_src.append("Wi-Fi %s" % (getattr(self._host_wifi, "iface", "")
+                                                  or self._radio.host_iface()))
+                elif not self._radio.has_esp32() or self._radio.host_card:
+                    # no ESP32, or the player pinned a card (missing / busy): say so,
+                    # never move the wardrive to another radio behind their back
+                    self._term("[host-wifi] wardrive not started: %s" % why, "warn")
+                    self.set_status("Wardrive not started: %s" % why)
+                    if not want_bt:
+                        return
+                else:
+                    self._term("[host-wifi] %s - Wi-Fi goes to the ESP32" % why, "warn")
+                    serial_bands += ["wifi24", "wifi5"]
+            else:
+                serial_bands += ["wifi24", "wifi5"]
+
+        # --- BLE source: the host's own Bluetooth (CM5) or the ESP32 node ---
+        if want_bt:
+            if self._radio is not None and self._radio.resolve("ble") == "host":
+                why = self._start_host_ble_scan()
+                if not why:
+                    host_src.append("BLE host")
+                elif not self._radio.has_esp32():
+                    self._term("[host-ble] BLE not started: %s" % why, "warn")
+                    self.set_status("Wardrive not started: %s" % why)
+                    if not host_src and not serial_bands:
+                        return
+                else:
+                    self._term("[host-ble] %s - BLE goes to the ESP32" % why, "warn")
+                    serial_bands += ["ble"]
+            else:
+                serial_bands += ["ble"]
+
+        # --- the ESP32 node streams whatever bands the host did not take ----
+        if serial_bands:
+            self.send("set_wardrive_bands " + ",".join(serial_bands))
+            self.send("start_wardrive_serial")
+            self._wardrive_node = True
         self._wardrive_serial = kind
-        self.set_status("Wardrive (serial) %s - node streaming" % kind)
+        bits = []
+        if host_src:
+            bits.append(" + ".join(host_src))
+        if serial_bands:
+            bits.append("node %s" % ",".join(serial_bands))
+        self.set_status("Wardrive %s - %s" % (kind, " / ".join(bits) if bits else "nothing started"))
 
     def _start_host_wifi_scan(self) -> str:
         """Begin a Wi-Fi scan/wardrive on the host card, feeding the normal ingest.
@@ -2807,6 +2846,40 @@ class Backend:
             return ""
         except Exception as exc:
             self._term("[host-wifi] could not start: %s" % exc, "warn")
+            return str(exc)
+
+    def _start_host_ble_scan(self) -> str:
+        """Begin a BLE wardrive on the uConsole's OWN Bluetooth (CM5 BlueZ), feeding the
+        same ingest Wi-Fi uses. Pauses the proximity peer to free hci0. Returns '' when
+        started, else why not. EXPERIMENTAL: needs on-hardware validation (hci0 is shared
+        with the watch / BLE-HID / RACE / proximity)."""
+        try:
+            from watchdogs.host_ble import HostBle
+            if self._host_ble is not None and self._host_ble.running():
+                return ""                                  # already scanning
+            # free hci0 from the proximity peer; Watch/BLE-HID/RACE are mutually
+            # exclusive (one radio), so if one holds the adapter the scan finds nothing
+            try:
+                self.prox_pause()
+            except Exception:
+                pass
+            try:
+                hb = HostBle(
+                    on_row=lambda row, bt: self._ingest_wardrive_row(row, bt),
+                    msg=lambda t, l="raw": self._term(t, l),
+                    on_exit=lambda why="": self.prox_resume())
+                hb.start()
+            except Exception:
+                try:
+                    self.prox_resume()
+                except Exception:
+                    pass
+                raise
+            self._host_ble = hb
+            self._term("[host-ble] BLE wardrive on the host adapter (experimental)", "ok")
+            return ""
+        except Exception as exc:
+            self._term("[host-ble] could not start: %s" % exc, "warn")
             return str(exc)
 
     def start_wifi_scan(self) -> None:
@@ -2903,19 +2976,31 @@ class Backend:
             return ""
 
     def stop_wardrive_serial(self) -> None:
+        # Stop EVERY source that a wardrive may have started: the host Wi-Fi card, the
+        # host BLE adapter, and the ESP32 node. In 'all' mode more than one runs at once,
+        # so stopping only the first (the old behaviour) left the node streaming.
+        stopped = []
         if self._host_wifi is not None:
             try:
                 self._host_wifi.stop()
             except Exception:
                 pass
             self._host_wifi = None
-            self._wardrive_serial = None
-            self.set_status("wardrive stopped (host card)")
-            return
-        if self._wardrive_serial:
+            stopped.append("Wi-Fi card")
+        if self._host_ble is not None:
+            try:
+                self._host_ble.stop()
+            except Exception:
+                pass
+            self._host_ble = None
+            stopped.append("BLE host")
+        if self._wardrive_node:
             self.send("stop")
-            self._wardrive_serial = None
-            self.set_status("wardrive stopped")
+            self._wardrive_node = False
+            stopped.append("node")
+        self._wardrive_serial = None
+        self.set_status("wardrive stopped (%s)" % ", ".join(stopped) if stopped
+                        else "wardrive stopped")
 
     def is_wardrive_serial(self) -> bool:
         return self._wardrive_serial is not None
