@@ -12,6 +12,14 @@ minor versions.
 
 ---
 
+## [0.15.1] — 2026-12-23
+
+### Fixed
+
+- **Host BLE no longer needs a WiFi card to be available.** BLE → host was gated on a host WiFi card being detected, so a bare uConsole (its own CM5 Bluetooth, no extra card) could not route BLE to the host. BLE availability is now detected independently from the CM5 Bluetooth controller; the other functions (WiFi scan/wardrive, handshake, deauth) still require a host WiFi card. An explicit BLE → host choice always stays on the CM5 adapter and never silently swaps to the ESP32.
+
+---
+
 ## [0.15.0] — 2026-12-23
 
 ### Added
