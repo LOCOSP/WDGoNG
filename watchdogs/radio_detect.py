@@ -163,6 +163,8 @@ def summary(d=None) -> str:
         bits.append("ESP32 " + os.path.basename(d["esp32"]))
     for h in d["host_wifi"]:
         bits.append("host-WiFi %s%s" % (h["iface"], "" if h["up"] else " (down)"))
+    if d.get("host_ble"):
+        bits.append("host-BT " + d["host_ble"])
     return "  ".join(bits) if bits else "no radio detected"
 
 

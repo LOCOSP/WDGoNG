@@ -392,9 +392,13 @@ class RadioArbiter:
         if choice == "esp32":
             return "esp32" if self.has_esp32() else ("host" if host_ok else "")
         if choice == "host":
-            # a pinned Wi-Fi card means 'this card or nothing' (never swap radios);
-            # it does not apply to BLE, which has no card to pin (CM5 adapter only)
-            if cap != "ble" and self.host_card:
+            # an explicit host choice for BLE means 'the CM5 adapter or nothing' - never
+            # silently swap to the ESP32 (the no-fallback decision for host BLE). If the
+            # adapter is absent the start path reports it cleanly, without rerouting.
+            if cap == "ble":
+                return "host"
+            # a pinned Wi-Fi card means 'this card or nothing' (never swap radios)
+            if self.host_card:
                 return "host"
             return "host" if host_ok else ("esp32" if self.has_esp32() else "")
         # auto: ESP32 is primary, the host backend is the fallback / second radio
