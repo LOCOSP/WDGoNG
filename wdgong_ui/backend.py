@@ -2748,6 +2748,7 @@ class Backend:
         # host card) does not re-award XP or re-count APs already seen this session.
         serial_bands = []                         # bands the ESP32 node must still stream
         host_src = []                             # host sources we actually started
+        deny_reason = ""                          # why a chosen host source refused to start
 
         # --- Wi-Fi source: host card or the ESP32 node ----------------------
         if want_wifi:
@@ -2767,6 +2768,7 @@ class Backend:
                     # never move the wardrive to another radio behind their back
                     self._term("[host-wifi] wardrive not started: %s" % why, "warn")
                     self.set_status("Wardrive not started: %s" % why)
+                    deny_reason = why
                     if not want_bt:
                         return
                 else:
@@ -2790,6 +2792,7 @@ class Backend:
                     # 'nothing started' guard below.
                     self._term("[host-ble] BLE not started: %s" % why, "warn")
                     self.set_status("Wardrive BLE not started: %s" % why)
+                    deny_reason = why
             elif self._radio is None or self._radio.has_esp32():
                 serial_bands += ["ble"]
 
@@ -2797,7 +2800,9 @@ class Backend:
         # make is_wardrive_serial() lie and leave a STOP that stops nothing).
         if not serial_bands and not host_src:
             self._term("[wardrive] not started: no radio available", "warn")
-            self.set_status("Wardrive not started: no radio")
+            # keep the specific reason (e.g. 'BLE adapter still releasing hci0') if a
+            # chosen host source refused; fall back to the generic message otherwise
+            self.set_status("Wardrive not started: %s" % (deny_reason or "no radio"))
             return
         # --- the ESP32 node streams whatever bands the host did not take ----
         if serial_bands:
