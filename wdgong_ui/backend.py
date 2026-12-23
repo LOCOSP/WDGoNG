@@ -2915,8 +2915,13 @@ class Backend:
         with the watch / BLE-HID / RACE / proximity). Returns '' when the thread launched."""
         try:
             from watchdogs.host_ble import HostBle
-            if self._host_ble is not None and self._host_ble.running():
-                return ""                                  # already scanning
+            self.drain_ble_events()                        # clear a finished scanner first
+            if self._host_ble is not None:
+                # a scanner still owns hci0 (running, or stopping and not yet confirmed
+                # down): never start a second one on the same adapter
+                if self._host_ble.running():
+                    return ""                              # already scanning (idempotent)
+                return "BLE adapter still releasing hci0"  # stopping; retry shortly
             self._pause_ble_prox()
             hb = HostBle(
                 on_row=lambda row, bt: self._ingest_wardrive_row(row, bt),
@@ -3074,11 +3079,16 @@ class Backend:
             stopped.append("Wi-Fi card")
         if self._host_ble is not None:
             try:
-                self._host_ble.stop()
+                self._host_ble.stop()          # signal + bounded join; exit enqueues on thread end
             except Exception:
                 pass
-            self._host_ble = None
-            self._resume_ble_prox()            # give hci0 back now, even if the thread overran
+            # Do NOT drop the handle or resume proximity here: the OLD scanner still owns
+            # hci0 until ITS exit event is drained. If stop()'s join already saw the thread
+            # end, the event is queued and this drain cleans up now (resume prox + clear);
+            # if the thread overran, the handle stays (a new BLE start is refused) and the
+            # next poll() drains it once the thread really ends. This prevents two scanners
+            # on hci0 and a premature proximity resume.
+            self.drain_ble_events()
             stopped.append("BLE host")
         if self._wardrive_node:
             self.send("stop")
