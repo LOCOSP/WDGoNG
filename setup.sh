@@ -471,7 +471,7 @@ if [ $ERRORS -eq 0 ]; then
     echo -e "${GREEN}  Setup complete! No errors.${NC}"
     echo -e "${GREEN}========================================${NC}"
     echo ""
-    echo "  Run the game:  ./wdgong_ui/run_ui.sh"
+    echo "  Run the game:  ./run.sh"
     echo ""
     rm -f "$PIP_LOG" "$APT_LOG" 2>/dev/null
 else

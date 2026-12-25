@@ -12,6 +12,14 @@ minor versions.
 
 ---
 
+## [0.15.4] — 2026-12-25
+
+### Fixed
+
+- **The start command printed by the one-line installer works.** The installer told new players to run `sudo ./run.sh` and created a desktop icon that did the same, but the game had no such file (`./run.sh: command not found`). There is now a `run.sh` in the game folder, so that command and existing icons work after an update. The icon also gets its picture back. `sudo` is not needed; the launcher asks for it. If the game never started for you, run the one-line installer again. (Reported by treddoc.)
+
+---
+
 ## [0.15.3] — 2026-12-25
 
 ### Fixed

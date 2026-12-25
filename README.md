@@ -123,7 +123,7 @@ bash setup.sh          # creates the venv, installs everything (apt + pip), buil
 ## Running
 
 ```bash
-./wdgong_ui/run_ui.sh          # or double-click the "WatchDogsGo NG" desktop icon
+./run.sh          # or double-click the "Watch Dogs Go" desktop icon
 ```
 
 The launcher auto-detects the ESP32 serial port, powers the AIO USB rail, stops
@@ -184,7 +184,7 @@ can reach the repo over SSH even though the app runs as root.)
 **Manual:**
 
 ```bash
-cd ~/python/WDGoNG && git pull --ff-only && ./wdgong_ui/run_ui.sh
+cd ~/python/WDGoNG && git pull --ff-only && ./run.sh
 ```
 
 > Don't download a ZIP over the folder — that breaks the git checkout and leaves stale

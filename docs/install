@@ -94,11 +94,11 @@ if [ -d "$DESKTOP_DIR" ]; then
 [Desktop Entry]
 Name=Watch Dogs Go
 Comment=Open-World Hacking RPG
-Exec=lxterminal --title="ESP32 Watch Dogs" -e bash -c "cd $INSTALL_DIR && sudo -E ./run.sh; read -p 'Press Enter to close...'"
+Exec=lxterminal --title="ESP32 Watch Dogs" -e bash -c "cd $INSTALL_DIR && ./run.sh; read -p 'Press Enter to close...'"
 Terminal=false
 Type=Application
 Categories=Game;Security;
-Icon=$INSTALL_DIR/assets/icon.png
+Icon=$INSTALL_DIR/assets/watchdogs-icon.svg
 DESKTOP
     chmod +x "$DESKTOP_FILE" 2>/dev/null || true
     chown "$TARGET_USER:$TARGET_USER" "$DESKTOP_FILE" 2>/dev/null || true
@@ -112,7 +112,7 @@ echo -e "${GREEN}╔════════════════════
 echo -e "${GREEN}║         Installation complete!              ║${NC}"
 echo -e "${GREEN}╚══════════════════════════════════════════════╝${NC}"
 echo ""
-echo -e "  ${CYAN}To start:${NC}  cd $INSTALL_DIR && sudo ./run.sh"
+echo -e "  ${CYAN}To start:${NC}  cd $INSTALL_DIR && ./run.sh"
 if [ -d "$DESKTOP_DIR" ]; then
     echo -e "  ${CYAN}Desktop:${NC}  Double-click Watch Dogs Go on desktop"
 fi

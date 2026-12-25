@@ -21,13 +21,13 @@ Open-world hacking RPG for the ClockworkPi uConsole with real WiFi/BLE scanning,
 git clone https://github.com/LOCOSP/WDGoNG.git
 cd WDGoNG
 bash setup.sh             # creates venv, installs dependencies
-./wdgong_ui/run_ui.sh     # auto-detects ESP32, starts game (asks for sudo itself)
+./run.sh                  # auto-detects ESP32, starts game (asks for sudo itself)
 ```
 
 ### Manual Port
 
 ```bash
-sudo ./run.sh /dev/ttyACM1   # explicit serial port
+./run.sh /dev/ttyACM1     # explicit serial port
 ```
 
 ### AIO v2
