@@ -64,7 +64,9 @@ class _SameOriginRedirect(HTTPRedirectHandler):
                 req.full_url, code,
                 "refused cross-origin/insecure redirect to %s (API key not forwarded)"
                 % (new.hostname or "?"), headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        follow = super().redirect_request(req, fp, code, msg, headers, newurl)
+        fp.close()                                # urllib would read the whole body first
+        return follow
 
 
 # Shared opener: all authenticated calls go through _open(), which uses this, so
@@ -245,15 +247,19 @@ _AGG_FIELDS = ("imported", "updated", "duplicates", "cooldown", "cap_hits",
                "no_gps", "bad_rows")
 
 
-# One-time re-send. Between 2026-12-19 16:28 and 2026-12-24 23:34 UTC the portal
-# confirmed uploads but stored no networks, so sessions synced then are marked
-# uploaded although their networks never arrived. The portal has released those
-# batches and does not count networks it already has twice, so taking a few sessions
-# too many is safe and missing one is not. The log has local times without an offset:
-# the bounds are plain local times wide enough for every time zone.
-RESEND_ID = "nets-2026-12-19"
+# One-time re-send. From 2026-12-09 until 2026-12-25 03:06 UTC the portal could confirm
+# an upload without storing all of its networks, and the game up to 0.15.4 did not
+# notice a partial import, so such sessions are marked uploaded. The portal reports
+# those batches as missing in /api/upload-keys and does not count networks it already
+# has twice, so taking a few sessions too many is safe and missing one is not. There is
+# no upper bound: 0.15.4 and older may stay in use for a while. The log has local times
+# without an offset: the bound is a plain local time early enough for every time zone.
+RESEND_ID = "nets-2026-12-25"
 _RESEND_HOST = "wdgwars.pl"
-_RESEND_FROM, _RESEND_TO = "2026-12-18 12:00:00", "2026-12-26 12:00:00"
+_RESEND_FROM = "2026-12-08 00:00:00"
+ANSWER_MAX_BYTES = 4 * 1024 * 1024        # a portal answer larger than this is not read
+SPLIT = -1                                # state: this batch goes out in two halves
+PARTIAL_TRIES = 3                         # sends of a batch the portal stores only in part
 _LOG_MAX_BYTES = 2 * 1024 * 1024                      # the game rotates at 256 KB
 _LOG_TIME = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d")
 _LOG_SESSION = re.compile(r".{19} \[\w+\] \[\d+/\d+\] (.+?): (\d+ nets\b)?")
@@ -263,6 +269,26 @@ _LOG_RUN = re.compile(r".{19} \[\w+\] WDGWars: (?:uploading|done) ")
 class _EmptyAnswer(OSError):
     """A 2xx answer without a readable body: delivery is unconfirmed, so the batch
     stays pending and is re-sent (the idempotency key makes that safe)."""
+
+
+class _JobGone(_EmptyAnswer):
+    """The import job is over without a receipt or unknown to the portal: asking for
+    it again is pointless, the batch has to be sent again."""
+
+
+def _read_answer(resp) -> bytes:
+    """Body of an upload answer, bounded so a broken server cannot fill the memory."""
+    raw = resp.read(ANSWER_MAX_BYTES + 1)
+    if len(raw) > ANSWER_MAX_BYTES:
+        raise _EmptyAnswer("answer from the portal is too large")
+    return raw
+
+
+def _wait_s(*answers) -> float:
+    """Longest valid retry_after (seconds) in these answers, 60 when there is none."""
+    ok = [w for w in (a.get("retry_after") for a in answers)
+          if type(w) in (int, float) and w > 0]
+    return min(max(ok, default=60), 3600)
 
 
 class _BatchPending(Exception):
@@ -326,6 +352,9 @@ class PortalSync:
 
         self._uploaded_sessions: set = set()
         self._resent: set = set()                 # one-time re-sends already applied
+        self._partial: dict = {}     # session -> {key: [partial imports, time of next try]}
+        self._jobs: dict = {}        # session -> {key: import job without a receipt yet}
+        self._forgotten: dict = {}                # session -> times it was deleted
         self._state_lock = threading.RLock()      # upload worker + UI threads
         self._state_warned = False
         self._state_unsaved = False               # memory is newer than the file
@@ -382,7 +411,23 @@ class PortalSync:
         resent = data.get("resent")
         self._resent = ({n for n in resent if isinstance(n, str)}
                         if isinstance(resent, list) else set())
-        if RESEND_ID not in self._resent:
+        self._partial = {}
+        partial = data.get("partial")
+        for name, tries in (partial.items() if isinstance(partial, dict) else ()):
+            if isinstance(tries, dict):
+                self._partial[name] = {
+                    k: v for k, v in tries.items()
+                    if isinstance(v, list) and len(v) == 2 and type(v[0]) is int and (v[0] > 0 or v[0] == SPLIT)
+                    and type(v[1]) in (int, float)}
+        self._jobs = {}
+        jobs = data.get("jobs")
+        for name, ids in (jobs.items() if isinstance(jobs, dict) else ()):
+            if isinstance(ids, dict):
+                self._jobs[name] = {k: v for k, v in ids.items()
+                                    if (type(v) is int and v > 0) or (isinstance(v, str) and v)}
+        # no "partial": 0.15.4 or older has written the file since and may have
+        # closed a session after a partial import again
+        if RESEND_ID not in self._resent or "partial" not in data:
             self._requeue_lost_networks()
 
     def _replace_file(self, path: Path, raw: bytes) -> None:
@@ -418,7 +463,9 @@ class PortalSync:
             try:
                 self._replace_file(self._state_path, json.dumps({
                     "uploaded": sorted(self._uploaded_sessions),
-                    "resent": sorted(self._resent)}).encode("utf-8"))
+                    "resent": sorted(self._resent),
+                    "partial": self._partial,
+                    "jobs": self._jobs}).encode("utf-8"))
                 self._state_unsaved = False
                 return True
             except OSError as e:
@@ -433,15 +480,48 @@ class PortalSync:
                       f" ({e.strerror or type(e).__name__})", "warn")
 
     def forget_session(self, name: str) -> None:
-        """A deleted session leaves the uploaded list, so its name can be reused."""
+        """A deleted session leaves the uploaded list, so its name can be reused.
+        An upload of it that is still running no longer changes anything."""
         with self._state_lock:
-            if name in self._uploaded_sessions:
+            self._forgotten[name] = self._forgotten.get(name, 0) + 1
+            if (name in self._uploaded_sessions or name in self._partial
+                    or name in self._jobs):
                 self._uploaded_sessions.discard(name)
+                self._partial.pop(name, None)
+                self._jobs.pop(name, None)
                 self._save_state()
 
-    def _sent_in_outage(self) -> tuple:
-        """(sessions portal_sync.log shows as sent in the outage, history complete?).
-        Complete only when the log is readable and starts before the outage."""
+    def _set_job(self, run: dict, key: str, job_id) -> None:
+        """Remember the import job of a batch until its receipt is booked (None: done).
+        An import can take longer than one sync waits, and a partial one is not in
+        /api/upload-keys afterwards."""
+        with self._state_lock:
+            if self._forgotten.get(run["name"], 0) != run["gen"]:
+                return
+            jobs = self._jobs.get(run["name"], {})
+            if jobs.get(key) == job_id:
+                return
+            if job_id is None:
+                del jobs[key]
+            else:
+                self._jobs.setdefault(run["name"], {})[key] = job_id
+            self._save_state()
+
+    def _note_partial(self, name: str, key: str, wait: float, gen: int) -> int:
+        """Count one more partial import of a batch and when to try again."""
+        with self._state_lock:
+            if self._forgotten.get(name, 0) != gen:
+                return 1                          # deleted meanwhile
+            tries = self._partial.setdefault(name, {})
+            n = max(tries.get(key, [0])[0], 0) + 1
+            tries[key] = [n, int(time.time() + wait) + 1]
+            self._jobs.get(name, {}).pop(key, None)    # same write: never counted twice
+            self._save_state()
+            return n
+
+    def _sent_in_period(self) -> tuple:
+        """(sessions portal_sync.log shows as sent since _RESEND_FROM, history complete?).
+        Complete only when the log is readable and starts before that time."""
         names, oldest, current, sending = set(), "", False, ""
         for fname in ("portal_sync.log.1", "portal_sync.log"):
             path = self._state_path.parent / fname
@@ -466,7 +546,7 @@ class PortalSync:
                     sending = ""
                 # every line of a session counts: its batches may go out days apart
                 # when the device sleeps in between
-                if sending and _RESEND_FROM <= line[:19] <= _RESEND_TO:
+                if sending and line[:19] >= _RESEND_FROM:
                     names.add(sending)
         return names, current and "" < oldest < _RESEND_FROM
 
@@ -479,15 +559,15 @@ class PortalSync:
 
     def _requeue_lost_networks(self) -> None:
         """Once per install: put sessions whose networks the portal may have lost (see
-        RESEND_ID) back in the upload queue: those the log shows as sent in that
-        period and those recorded in it. If the log does not reach back that far,
+        RESEND_ID) back in the upload queue: those the log shows as sent since then
+        and those recorded since then. If the log does not reach back that far,
         every uploaded session with networks qualifies."""
         if (urlsplit(self._api_url).hostname or "") != _RESEND_HOST:
             lost = set()                          # another server: not affected
         else:
-            lost, complete = self._sent_in_outage()
+            lost, complete = self._sent_in_period()
             for n in self._uploaded_sessions:
-                if not complete or _RESEND_FROM[:10] <= n[:10] <= _RESEND_TO[:10]:
+                if not complete or n[:10] >= _RESEND_FROM[:10]:
                     if self._has_networks(n) or not (self._loot_base / n).is_dir():
                         lost.add(n)               # not there now: may be restored later
             lost &= self._uploaded_sessions
@@ -501,7 +581,7 @@ class PortalSync:
             return
         n = sum(map(self._has_networks, lost))
         if n:
-            self._log("WDGWars: the portal may have lost networks sent Dec 19-24", "warn")
+            self._log("WDGWars: the portal may have missed networks since Dec 9", "warn")
             self._log(f"WDGWars: {n} session(s) queued again - run WDGWars Sync", "warn")
 
     @property
@@ -535,19 +615,27 @@ class PortalSync:
                 pending.append(d)
         return pending
 
-    def _mark_uploaded(self, session_dir: Path) -> bool:
+    def _is_active(self, name: str) -> bool:
+        try:
+            return name == (self._active_session() or "")
+        except Exception:
+            return False
+
+    def _mark_uploaded(self, session_dir: Path, gen: Optional[int] = None) -> bool:
         """Mark a session done so it drops out of the pending queue. Returns
         False (keeps it pending) when it is the active, still-growing session —
-        otherwise rows appended after this upload would never be re-offered."""
-        try:
-            if session_dir.name == (self._active_session() or ""):
-                return False
-        except Exception:
-            pass
+        otherwise rows appended after this upload would never be re-offered.
+        gen: value of _forgotten when the upload started."""
+        if self._is_active(session_dir.name):
+            return False
         with self._state_lock:
+            if gen is not None and self._forgotten.get(session_dir.name, 0) != gen:
+                return True                       # deleted; a new one may use the name
             if not session_dir.is_dir():
                 return True                       # deleted while it was being sent
             self._uploaded_sessions.add(session_dir.name)
+            self._partial.pop(session_dir.name, None)
+            self._jobs.pop(session_dir.name, None)
             self._save_state()
         return True
 
@@ -709,7 +797,7 @@ class PortalSync:
                        sort_keys=True).encode("utf-8")).hexdigest()
 
     def _post_session(self, networks, aircraft, mc_nodes,
-                      include_xp: bool = True) -> dict:
+                      include_xp: bool = True, on_job=None) -> dict:
         """One signed POST of a single batch. game_xp rides along as
         declared-by-game (never ranked); only on the first batch of a session to
         avoid re-sending a drifting value per batch."""
@@ -749,6 +837,8 @@ class PortalSync:
                 self._log(f"  <- accepted in {time.time() - t0:.1f} s, queued as job {data['job_id']}"
                           " - waiting for the receipt", "raw")
                 ra = data.get("retry_after")
+                if on_job:
+                    on_job(data["job_id"])
                 return self._poll_job(data["job_id"],
                                       first_wait=float(ra) if isinstance(ra, (int, float)) and 0 < ra <= 60 else 2.0)
             # Accepted (202) but no job id: there is no way to confirm the import,
@@ -769,11 +859,14 @@ class PortalSync:
         """True when a synchronous answer is an actual import receipt: it carries a
         receipt id, is an idempotent replay, or reports at least one counted field.
         A bare {} or a status-only body is not a receipt."""
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or data.get("ok", True) is not True:
             return False
-        if data.get("receipt_id") or data.get("idempotent_replay"):
+        rid = data.get("receipt_id")
+        if data.get("partial") or data.get("idempotent_replay") is True:
             return True
-        return any(k in data for k in _AGG_FIELDS)
+        if (type(rid) is int and rid > 0) or (isinstance(rid, str) and rid.strip()):
+            return True
+        return any(type(data.get(k)) in (int, float) for k in _AGG_FIELDS)
 
     # ---- the conversation with the portal, readable in the game console ----
     @staticmethod
@@ -803,7 +896,7 @@ class PortalSync:
         if ver and ver != getattr(self, "_api_ver_seen", None):
             self._api_ver_seen = ver
             self._log(f"  portal upload API {self._srv_text(ver, 24)}", "raw")
-        raw = resp.read()
+        raw = _read_answer(resp)
         if not raw.strip():
             raise _EmptyAnswer(f"{what}: empty answer from the portal")
         try:
@@ -828,7 +921,7 @@ class PortalSync:
         t0 = time.time()
         deadline = t0 + 180.0
         delay = 2.0
-        last_state, last_said = None, t0
+        last_state, last_said, answered = None, t0, False
         not_found = 0
         time.sleep(first_wait)
         while time.time() < deadline:
@@ -836,7 +929,7 @@ class PortalSync:
             req.add_header("X-API-Key", self._api_key)
             try:
                 with self._open(req, timeout=30) as resp:
-                    raw = resp.read()
+                    raw = _read_answer(resp)
                     final_url = resp.geturl() if hasattr(resp, "geturl") else url
                     ctype = (resp.headers.get("Content-Type", "") if getattr(resp, "headers", None) else "")
                 if "/login" in (final_url or "") or "text/html" in ctype.lower():
@@ -854,7 +947,7 @@ class PortalSync:
                     # repeated 404 is final - not something to wait out for 3 minutes
                     not_found += 1
                     if not_found >= 3:
-                        raise RuntimeError(f"portal does not know job {job_id} (404)")
+                        raise _JobGone(f"portal does not know job {job_id} (404)")
                 if e.code in (404, 425, 429, 502, 503, 504):   # not visible yet / busy
                     ra = e.headers.get("Retry-After") if getattr(e, "headers", None) else None
                     wait = float(ra) if ra and str(ra).isdigit() and 0 < int(ra) <= 120 else delay
@@ -868,16 +961,27 @@ class PortalSync:
                 # The receipt endpoint can answer before the job row is readable
                 # (empty body) - that is "not yet", never a failed upload.
                 j = {"status": "not visible yet"}
+            else:
+                answered = True
             st = (j.get("status") or "").lower()
             if st in ("done", "ok", "finished", "complete"):
+                if j.get("ok", True) is not True or str(j.get("job_id", job_id)) != str(job_id):
+                    raise _JobGone(f"unclear answer about job {job_id}")
                 rec = j.get("result")
                 if j.get("message"):
                     self._say_portal(j["message"])
                 self._log(f"  <- job {job_id} done after {time.time() - t0:.0f} s", "raw")
-                return rec if isinstance(rec, dict) else j
+                if not isinstance(rec, dict):
+                    rec = j
+                if rec.get("ok", True) is True and (j.get("partial") or rec.get("partial")):  # also when said next to the receipt
+                    return dict(rec, partial=True, retry_after=_wait_s(j, rec))
+                if not self._is_receipt(rec):
+                    # "done" without any result: the next sync asks for the key instead
+                    raise _JobGone(f"job {job_id} finished without a receipt")
+                return rec
             if st in ("failed", "error", "cancelled"):
                 why = self._srv_text(j.get("message") or j.get("error") or "no reason given", 300)
-                raise RuntimeError(f"portal job {job_id} {st}: {why}")
+                raise _JobGone(f"portal job {job_id} {st}: {why}")
             # still waiting: say so when the state changes, and every ~15 s
             now = time.time()
             if st != last_state or now - last_said >= 15:
@@ -891,6 +995,8 @@ class PortalSync:
             wait = float(ra) if isinstance(ra, (int, float)) and 0 < ra <= 60 else delay
             time.sleep(wait)
             delay = min(delay * 1.5, 15.0)
+        if not answered:                          # offline: says nothing about the job
+            raise _EmptyAnswer(f"no answer about job {job_id}")
         raise TimeoutError(f"no receipt for job {job_id} within 180 s")
 
     def sync(self, all_sessions: bool = True) -> None:
@@ -977,28 +1083,114 @@ class PortalSync:
                 req.add_header("Content-Type", "application/json")
                 req.add_header("X-API-Key", self._api_key)
                 with self._open(req, timeout=20) as resp:
-                    j = json.loads(resp.read().decode())
-                if not j.get("ok"):
+                    j = json.loads(_read_answer(resp).decode())
+                if j.get("ok") is not True:
                     missing.update(chunk)
                     continue
-                d = j.get("done", {}) or {}
-                p = j.get("processing", {}) or {}
-                done.update(d)
-                processing.update(p)
-                classified = set(d) | set(p) | set(j.get("missing", []) or [])
+                d, p, m = (j.get(f) or {} for f in ("done", "processing", "missing"))
                 for k in chunk:
-                    if k not in classified:   # 'missing' list + anything unlisted
+                    in_d, in_p = k in d, k in p
+                    # anything but one clear answer with a job number is sent again
+                    if k in m or in_d == in_p:
                         missing.add(k)
+                        continue
+                    v = (d if in_d else p)[k]
+                    if type(v) is not int or v <= 0:
+                        missing.add(k)
+                    else:
+                        (done if in_d else processing)[k] = v
             except Exception:
                 missing.update(chunk)         # 404/old server/network -> send all
         return done, processing, missing
 
-    def _post_batch_split(self, nets, ac, mc, include_xp: bool) -> list:
-        """POST one batch; on a 413 WAF burst (not a real size limit) halve it and
-        send the halves. Returns the list of receipt dicts for the pieces that
-        went. Raises _BatchPending when a piece can't be confirmed."""
+    def _settle(self, run: dict, key: str, rec: dict) -> None:
+        """Book the receipt of one sent batch (or of one half of a split batch)."""
+        self._accumulate(run["agg"], rec)
+        if rec.get("partial"):                    # confirmed, but not all of it stored
+            n = self._note_partial(run["name"], key, _wait_s(rec), run["gen"])
+            self._log(f"  the portal stored only part of this batch (try {n} of"
+                      f" {PARTIAL_TRIES})", "warn")
+            run["pending" if n < PARTIAL_TRIES else "given_up"] = True
+        self._set_job(run, key, None)
+        self._handle_upload_badges(rec)
+
+    def _job_receipt(self, run: dict, key: str, job_id) -> dict:
+        self._set_job(run, key, job_id)
         try:
-            return [self._post_session(nets, ac, mc, include_xp=include_xp)]
+            return self._poll_job(job_id)
+        except _JobGone:
+            self._set_job(run, key, None)
+            raise
+
+    def _post(self, nets, ac, mc, run: dict, key: str) -> dict:
+        """POST one batch and wait for its receipt; the XP goes with the first one."""
+        def accepted(job_id):
+            run["xp"] = False
+            self._set_job(run, key, job_id)
+        try:
+            rec = self._post_session(nets, ac, mc, include_xp=run["xp"], on_job=accepted)
+        except _JobGone:
+            self._set_job(run, key, None)
+            raise
+        run["xp"] = False
+        return rec
+
+    def _send_halves(self, nets, ac, mc, run: dict) -> None:
+        """Send a batch as two batches, skipping a half the portal already has."""
+        halves = _halve(nets, ac, mc)
+        keys = [self._idem_key(*h) for h in halves]
+        done, processing, _m = self._upload_keys_lookup(keys)
+        for key, half in zip(keys, halves):
+            if key in done:
+                continue
+            if key in processing:
+                self._settle(run, key, self._job_receipt(run, key, processing[key]))
+            else:
+                self._post_batch_split(*half, run)
+
+    def _may_send(self, run: dict, key: str) -> bool:
+        """False for a batch the portal keeps storing only in part: its tries are used
+        up, or the time the portal asked for has not passed yet."""
+        with self._state_lock:
+            n, at = self._partial.get(run["name"], {}).get(key, (0, 0))
+        if n >= PARTIAL_TRIES:
+            run["given_up"] = True
+            return False
+        wait = at - time.time()
+        if n and 0 < wait <= 3601:                # further ahead: the clock was changed
+            self._log(f"  the portal asked to wait {wait:.0f} s before this batch", "warn")
+            run["pending"] = True
+            return False
+        return True
+
+    def _post_batch_split(self, nets, ac, mc, run: dict) -> None:
+        """POST one batch and book its receipt; on a 413 WAF burst (not a real size
+        limit) halve it and send the halves, each with its own key and count.
+        Raises _BatchPending when a piece can't be confirmed."""
+        key = self._idem_key(nets, ac, mc)
+        if not self._may_send(run, key):
+            return
+        with self._state_lock:
+            split = self._partial.get(run["name"], {}).get(key, (0,))[0] == SPLIT
+            job = self._jobs.get(run["name"], {}).get(key)
+        if split:                                 # the halves have their own state
+            self._send_halves(nets, ac, mc, run)
+            return
+        if job:                                   # accepted earlier, result never seen
+            try:
+                rec = self._job_receipt(run, key, job)
+            except _JobGone as e:
+                self._log(f"  {self._srv_text(str(e), 60)}", "raw")
+                self._log("  sending the batch again", "raw")
+            except TimeoutError:                  # and not in /api/upload-keys: a dead job
+                self._set_job(run, key, None)
+                self._log("  still no receipt; batch kept pending", "warn")
+                raise _BatchPending()
+            else:
+                self._settle(run, key, rec)
+                return
+        try:
+            rec = self._post(nets, ac, mc, run, key)
         except HTTPError as e:
             if e.code == 429:
                 ra = e.headers.get("Retry-After") if getattr(e, "headers", None) else None
@@ -1006,27 +1198,37 @@ class PortalSync:
                 self._log(f"  <- HTTP 429 rate limit - the portal asks to wait {wait} s, then retrying", "warn")
                 time.sleep(wait)
                 try:
-                    return [self._post_session(nets, ac, mc, include_xp=include_xp)]
+                    rec = self._post(nets, ac, mc, run, key)
                 except Exception:
                     raise _BatchPending()
+                self._settle(run, key, rec)
+                return
             if e.code == 413:
                 n = len(nets) + len(ac) + len(mc)
                 if n <= BATCH_SPLIT_MIN:
                     self._log(f"  HTTP 413 on a minimal batch ({n} rows) — "
                               "kept pending", "err")
                     raise _BatchPending()
-                (an, aa, am), (bn, ba, bm) = _halve(nets, ac, mc)
                 self._log(f"  HTTP 413 — splitting {n} rows and retrying", "warn")
-                out = self._post_batch_split(an, aa, am, include_xp)
-                out += self._post_batch_split(bn, ba, bm, False)
-                return out
+                with self._state_lock:
+                    if self._forgotten.get(run["name"], 0) == run["gen"]:
+                        self._partial.setdefault(run["name"], {})[key] = [SPLIT, 0]
+                        self._save_state()
+                self._send_halves(nets, ac, mc, run)
+                return
             if e.code == 409:
                 # same key still importing server-side — not a failure; resume later
                 self._log("  Still importing (409) — batch kept pending", "warn")
+                try:
+                    job = json.loads(e.read(65536)).get("job_id")
+                    if type(job) is int and job > 0:
+                        self._set_job(run, key, job)
+                except (AttributeError, ValueError, OSError):
+                    pass                          # the next sync finds it by its key
                 raise _BatchPending()
             body = ""
             try:
-                raw = e.read().decode("utf-8", errors="replace")
+                raw = e.read(65536).decode("utf-8", errors="replace")
                 try:
                     jj = json.loads(raw)
                     body = jj.get("message") or jj.get("error") or raw
@@ -1044,6 +1246,7 @@ class PortalSync:
             self._log(f"  {why} - no receipt yet; batch kept pending, the next sync"
                       " re-sends it (no duplicates)", "warn")
             raise _BatchPending()
+        self._settle(run, key, rec)
 
     def _accumulate(self, agg: dict, result: dict) -> None:
         for f in _AGG_FIELDS:
@@ -1087,13 +1290,17 @@ class PortalSync:
         """Upload one session as 1+ batches. Returns (sessions_done_inc,
         nets_imported_inc). The session is marked uploaded only when EVERY batch
         is confirmed; otherwise it stays PENDING and resumes its unsent batches."""
+        name = session_dir.name
+        with self._state_lock:
+            gen = self._forgotten.get(name, 0)
+        growing = self._is_active(name)           # rows may follow the ones read below
         networks = self._dedup_networks(
             self._parse_networks(session_dir / "wardriving.csv"))
         aircraft = self._parse_adsb(session_dir / "adsb_aircraft.csv")
         mc_nodes = self._parse_meshcore(session_dir / "meshcore_nodes.csv")
 
         if not networks and not aircraft and not mc_nodes:
-            if self._mark_uploaded(session_dir):
+            if not growing and self._mark_uploaded(session_dir, gen):
                 self._log(f"[{i+1}/{total}] {session_dir.name}: no GPS data", "raw")
             else:
                 self._log(f"[{i+1}/{total}] {session_dir.name}: active, "
@@ -1114,47 +1321,42 @@ class PortalSync:
 
         # Resume: ask which batch keys the server already has / is importing, so
         # we re-send only what's actually missing instead of every batch.
-        done_keys, proc_keys = {}, {}
-        if nb > 1:
-            done_keys, proc_keys, _m = self._upload_keys_lookup(
-                [b["key"] for b in batches])
-            if done_keys or proc_keys:
-                self._log(f"  resume: {len(done_keys)} already done, "
-                          f"{len(proc_keys)} importing, "
-                          f"{nb - len(done_keys) - len(proc_keys)} to send", "raw")
-
+        done_keys, proc_keys, _m = self._upload_keys_lookup([b["key"] for b in batches])
+        if len(done_keys) == nb:
+            self._log("  the portal already has this session", "raw")
+        elif nb > 1 and (done_keys or proc_keys):
+            self._log(f"  resume: {len(done_keys)} already done, "
+                      f"{len(proc_keys)} importing, "
+                      f"{nb - len(done_keys) - len(proc_keys)} to send", "raw")
         agg: dict = {}
-        all_confirmed = True
-        first_send = True
+        run = {"name": name, "gen": gen, "agg": agg, "pending": False, "given_up": False,
+               "xp": True}
         for bi, b in enumerate(batches):
             key = b["key"]
             if key in done_keys:
                 continue                              # imported on a prior run
             try:
                 if key in proc_keys:                  # importing from a prior run
-                    rec = self._poll_job(proc_keys[key])
-                    self._accumulate(agg, rec)
-                    self._handle_upload_badges(rec)
+                    self._settle(run, key, self._job_receipt(run, key, proc_keys[key]))
                 else:
-                    for rec in self._post_batch_split(
-                            b["networks"], b["aircraft"], b["meshcore_nodes"],
-                            include_xp=first_send):
-                        self._accumulate(agg, rec)
-                        self._handle_upload_badges(rec)
-                    first_send = False
+                    self._post_batch_split(b["networks"], b["aircraft"],
+                                           b["meshcore_nodes"], run)
             except _BatchPending:
-                all_confirmed = False
+                run["pending"] = True
                 break
             except Exception as e:
                 self._log(f"  batch {bi+1}/{nb} error: {e}", "err")
-                all_confirmed = False
+                run["pending"] = True
                 break
             if bi < nb - 1:
                 time.sleep(0.5)                       # serial; well under 120/min
 
         self._report_agg(agg)
-        if all_confirmed:
-            if not self._mark_uploaded(session_dir):
+        if not run["pending"]:
+            if run["given_up"]:
+                self._log("  the portal keeps refusing some of these networks: not sent again", "warn")
+                self._log("  the session itself stays on this device", "warn")
+            if growing or not self._mark_uploaded(session_dir, gen):
                 self._log("  (active session — kept open for re-upload)", "raw")
             return 1, agg.get("imported", 0)
         self._log("  session kept PENDING — will resume unsent batches next sync",
@@ -1212,7 +1414,10 @@ class PortalSync:
         return new
 
     def _handle_upload_badges(self, result: dict) -> None:
-        new = self._apply_server_badges(result.get("new_badges", []))
+        badges = result.get("new_badges")
+        if not isinstance(badges, list):
+            return
+        new = self._apply_server_badges([b for b in badges if isinstance(b, str)])
         for b in new:
             self._log(f"  [BADGE] Unlocked: {b.upper().replace('_', ' ')}", "ok")
 
@@ -1224,7 +1429,7 @@ class PortalSync:
             req.add_header("Content-Type", "application/json")
             req.add_header("X-API-Key", self._api_key)
             with self._open(req, timeout=15) as resp:
-                result = json.loads(resp.read().decode())
+                result = json.loads(_read_answer(resp).decode())
             all_badges = result.get("badges", [])
             new_game = self._apply_server_badges(all_badges)
             parts = []
@@ -1253,7 +1458,7 @@ class PortalSync:
             req = Request(f"{self._api_base()}/api/me")
             req.add_header("X-API-Key", self._api_key)
             with self._open(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode())
+                data = json.loads(_read_answer(resp).decode())
             if not data.get("ok"):
                 self._log(f"  /api/me: {data.get('error', 'unknown error')}", "warn")
                 return None
@@ -1281,7 +1486,7 @@ class PortalSync:
             req = Request(f"{self._api_base()}/api/rabbits")
             req.add_header("X-API-Key", self._api_key)
             with self._open(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode())
+                data = json.loads(_read_answer(resp).decode())
             if not data.get("ok"):
                 return []
             return data.get("rabbits", []) or []
@@ -1358,7 +1563,7 @@ class PortalSync:
             req = Request(f"{self._api_base()}/api/device-pair", data=body, method="POST")
             req.add_header("Content-Type", "application/json")
             with self._open(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode())
+                data = json.loads(_read_answer(resp).decode())
             return data if data.get("ok") else None
         except Exception as e:
             log.debug("request_pair: %s", e)
@@ -1371,7 +1576,7 @@ class PortalSync:
             req = Request(f"{self._api_base()}/api/device-pair", data=body, method="POST")
             req.add_header("Content-Type", "application/json")
             with self._open(req, timeout=15) as resp:
-                return json.loads(resp.read().decode())
+                return json.loads(_read_answer(resp).decode())
         except HTTPError as e:
             return {"ok": False, "error": "bad_request" if e.code == 403 else "http_%d" % e.code}
         except Exception as e:
@@ -1400,7 +1605,7 @@ class PortalSync:
             req = Request(url)
             req.add_header("X-API-Key", self._api_key)
             with self._open(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode())
+                data = json.loads(_read_answer(resp).decode())
             return data if data.get("ok") else None
         except Exception as e:
             log.debug("fetch_game_state: %s", e)

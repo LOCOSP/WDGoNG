@@ -12,6 +12,18 @@ minor versions.
 
 ---
 
+## [0.15.5] — 2026-12-25
+
+### Fixed
+
+- **WDGWars Sync notices when the portal stored only part of a session.** The portal could answer "received" and still leave out new networks from a batch, and the game marked the session as uploaded anyway. Such a batch now stays in the queue and is sent again on a later sync, up to 3 times. After that the game tells you and stops sending it; the session itself stays on your device.
+- **Networks lost since December 9 get another chance.** Some sessions re-sent with 0.15.3 or 0.15.4 before December 25, 03:06 UTC were turned away by the portal, and some earlier uploads were stored only in part. The portal is fixed. After this update the game puts the sessions that may be affected back in the queue once, asks the portal what it is missing and sends only that. Networks the portal already has are not counted twice. Sessions deleted from the device cannot be recovered.
+- **A session counts as uploaded only with a clear confirmation.** An empty or contradictory answer from the portal keeps it in the queue, and networks recorded while an upload was running are no longer skipped when the recording ends before the portal answers.
+
+**What to do:** update, start the game and run **WDGWars Sync** once. Many sessions may show up in the queue; those the portal already has are skipped quickly.
+
+---
+
 ## [0.15.4] — 2026-12-25
 
 ### Fixed
