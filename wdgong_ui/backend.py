@@ -591,6 +591,7 @@ class Backend:
                 get_xp=lambda: self._xp,
                 node_tag=self._hw_id(),
             )
+            self._upl_ts = 0        # it may have put sessions back in the queue
         except Exception as exc:
             self._term(f"WDGWars sync unavailable: {exc}", "warn")
             self._portal = None
@@ -7857,14 +7858,9 @@ class Backend:
         # drop it from the uploader's done-set so the name can't shadow a future
         # session, and re-index the journal in the background.
         try:
-            sp = Path(self._app_dir) / ".portal_sync_state.json"
-            if sp.is_file():
-                data = json.loads(sp.read_text())
-                up = set(data.get("uploaded", []))
-                if name in up:
-                    up.discard(name)
-                    data["uploaded"] = sorted(up)
-                    sp.write_text(json.dumps(data))
+            p = self._portal_sync()
+            if p is not None:
+                p.forget_session(name)
         except Exception:
             pass
         self._upl_ts = 0            # invalidate the uploaded-sessions cache

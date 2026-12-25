@@ -12,6 +12,15 @@ minor versions.
 
 ---
 
+## [0.15.3] — 2026-12-25
+
+### Fixed
+
+- **WDGWars Sync re-sends networks the portal may have lost.** From December 19 (16:28 UTC) to December 24 (23:34 UTC) the portal confirmed uploads but stored no WiFi/BLE networks, and the game marked those sessions as uploaded. The portal is fixed. After this update the game puts the sessions that may be affected back in the queue once; run **WDGWars Sync** to send them (stopping a Cluster wardrive also uploads the queue). If the local sync log does not reach back to December 19, all uploaded sessions with networks are offered again. Networks the portal already has are not counted twice. Sessions deleted from the device cannot be recovered.
+- **The list of uploaded sessions is saved safely.** An interrupted write or a full disk no longer damages it, and starting a second sync during an upload can no longer forget a session that was just confirmed.
+
+---
+
 ## [0.15.2] — 2026-12-23
 
 ### Fixed

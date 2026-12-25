@@ -30,7 +30,9 @@ import json
 import logging
 import os
 import platform as _plat
+import re
 import secrets as _secrets
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -243,6 +245,21 @@ _AGG_FIELDS = ("imported", "updated", "duplicates", "cooldown", "cap_hits",
                "no_gps", "bad_rows")
 
 
+# One-time re-send. Between 2026-12-19 16:28 and 2026-12-24 23:34 UTC the portal
+# confirmed uploads but stored no networks, so sessions synced then are marked
+# uploaded although their networks never arrived. The portal has released those
+# batches and does not count networks it already has twice, so taking a few sessions
+# too many is safe and missing one is not. The log has local times without an offset:
+# the bounds are plain local times wide enough for every time zone.
+RESEND_ID = "nets-2026-12-19"
+_RESEND_HOST = "wdgwars.pl"
+_RESEND_FROM, _RESEND_TO = "2026-12-18 12:00:00", "2026-12-26 12:00:00"
+_LOG_MAX_BYTES = 2 * 1024 * 1024                      # the game rotates at 256 KB
+_LOG_TIME = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d")
+_LOG_SESSION = re.compile(r".{19} \[\w+\] \[\d+/\d+\] (.+?): (\d+ nets\b)?")
+_LOG_RUN = re.compile(r".{19} \[\w+\] WDGWars: (?:uploading|done) ")
+
+
 class _EmptyAnswer(OSError):
     """A 2xx answer without a readable body: delivery is unconfirmed, so the batch
     stays pending and is re-sent (the idempotency key makes that safe)."""
@@ -308,6 +325,11 @@ class PortalSync:
         self._get_xp = get_xp or (lambda: None)
 
         self._uploaded_sessions: set = set()
+        self._resent: set = set()                 # one-time re-sends already applied
+        self._state_lock = threading.RLock()      # upload worker + UI threads
+        self._state_warned = False
+        self._state_unsaved = False               # memory is newer than the file
+        self._state_unread = False                # exists but unreadable: never overwrite it
         self._uploading = False
         self._api_key = ""
         self._api_url = DEFAULT_API_URL
@@ -317,23 +339,170 @@ class PortalSync:
     # config / state
     # ------------------------------------------------------------------
     def _reload_config(self) -> None:
-        if self._state_path.is_file():
-            try:
-                data = json.loads(self._state_path.read_text())
-                self._uploaded_sessions = set(data.get("uploaded", []))
-            except Exception:
-                pass
         conf = _load_secrets_conf()
         self._api_key = conf.get("WARDRIVE_API_KEY", "")
         self._api_url = conf.get("WARDRIVE_API_URL", "") or DEFAULT_API_URL
+        with self._state_lock:
+            if not self._uploading:               # the worker's own state is newer
+                self._load_state()
 
-    def _save_state(self) -> None:
+    def _load_state(self) -> None:
+        if self._state_unsaved and not self._save_state():
+            return                                # still cannot save: memory is newer
         try:
-            self._state_path.write_text(json.dumps({
-                "uploaded": sorted(self._uploaded_sessions),
-            }))
-        except Exception:
-            pass
+            if self._state_path.exists() and not self._state_path.is_file():
+                raise OSError("not a regular file")
+            raw = self._state_path.read_bytes()
+            self._state_unread = False
+        except FileNotFoundError:
+            self._state_unread = False
+            self._resent.add(RESEND_ID)           # nothing was ever marked uploaded
+            return
+        except OSError as e:
+            self._state_unread = True
+            self._warn_state("read", e)
+            return
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict) or not isinstance(data.get("uploaded"), list):
+                raise ValueError("unexpected structure")
+        except ValueError:
+            # Damaged: keep a copy and what is already in memory. After a restart
+            # that is nothing, so every session is offered again, as before.
+            try:
+                self._replace_file(self._state_path.with_name(self._state_path.name + ".bad"), raw)
+                self._state_unread = False
+            except OSError as e:
+                self._state_unread = True         # no copy, so do not overwrite it
+                self._warn_state("copy", e)
+            if not self._uploaded_sessions:
+                self._resent.add(RESEND_ID)
+            return
+        self._uploaded_sessions = {n for n in data["uploaded"] if isinstance(n, str)}
+        resent = data.get("resent")
+        self._resent = ({n for n in resent if isinstance(n, str)}
+                        if isinstance(resent, list) else set())
+        if RESEND_ID not in self._resent:
+            self._requeue_lost_networks()
+
+    def _replace_file(self, path: Path, raw: bytes) -> None:
+        """Write a file in one step: an interrupted write or a full disk leaves the
+        previous one intact. Keeps the state file's mode and owner."""
+        fd, tmp = tempfile.mkstemp(prefix=self._state_path.name + ".", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                st = self._state_path.stat()
+                os.chmod(tmp, st.st_mode & 0o777)
+                if (st.st_uid, st.st_gid) != (os.geteuid(), os.getegid()):
+                    os.chown(tmp, st.st_uid, st.st_gid)
+            except FileNotFoundError:
+                os.chmod(tmp, 0o644)
+            except PermissionError:
+                pass                              # someone else's file: ours from now on
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _save_state(self) -> bool:
+        with self._state_lock:
+            if self._state_unread:
+                return False
+            try:
+                self._replace_file(self._state_path, json.dumps({
+                    "uploaded": sorted(self._uploaded_sessions),
+                    "resent": sorted(self._resent)}).encode("utf-8"))
+                self._state_unsaved = False
+                return True
+            except OSError as e:
+                self._state_unsaved = True
+                self._warn_state("save", e)
+                return False
+
+    def _warn_state(self, what: str, e: OSError) -> None:
+        if not self._state_warned:
+            self._state_warned = True
+            self._log(f"WDGWars: cannot {what} {self._state_path.name}"
+                      f" ({e.strerror or type(e).__name__})", "warn")
+
+    def forget_session(self, name: str) -> None:
+        """A deleted session leaves the uploaded list, so its name can be reused."""
+        with self._state_lock:
+            if name in self._uploaded_sessions:
+                self._uploaded_sessions.discard(name)
+                self._save_state()
+
+    def _sent_in_outage(self) -> tuple:
+        """(sessions portal_sync.log shows as sent in the outage, history complete?).
+        Complete only when the log is readable and starts before the outage."""
+        names, oldest, current, sending = set(), "", False, ""
+        for fname in ("portal_sync.log.1", "portal_sync.log"):
+            path = self._state_path.parent / fname
+            try:
+                if not path.exists():
+                    continue
+                if not path.is_file() or path.stat().st_size > _LOG_MAX_BYTES:
+                    return names, False
+                with open(path, "rb") as f:
+                    text = f.read(_LOG_MAX_BYTES).decode("utf-8", "replace")
+            except OSError:
+                return names, False
+            current = fname == "portal_sync.log"
+            for line in text.splitlines():
+                if not _LOG_TIME.match(line):
+                    continue
+                oldest = oldest or line[:19]
+                m = _LOG_SESSION.match(line)
+                if m:
+                    sending = m.group(1) if m.group(2) else ""
+                elif _LOG_RUN.match(line):
+                    sending = ""
+                # every line of a session counts: its batches may go out days apart
+                # when the device sleeps in between
+                if sending and _RESEND_FROM <= line[:19] <= _RESEND_TO:
+                    names.add(sending)
+        return names, current and "" < oldest < _RESEND_FROM
+
+    def _has_networks(self, name: str) -> bool:
+        """A read error counts as yes: better to offer the session once too often."""
+        try:
+            return (self._loot_base / name / "wardriving.csv").is_file()
+        except OSError:
+            return True
+
+    def _requeue_lost_networks(self) -> None:
+        """Once per install: put sessions whose networks the portal may have lost (see
+        RESEND_ID) back in the upload queue: those the log shows as sent in that
+        period and those recorded in it. If the log does not reach back that far,
+        every uploaded session with networks qualifies."""
+        if (urlsplit(self._api_url).hostname or "") != _RESEND_HOST:
+            lost = set()                          # another server: not affected
+        else:
+            lost, complete = self._sent_in_outage()
+            for n in self._uploaded_sessions:
+                if not complete or _RESEND_FROM[:10] <= n[:10] <= _RESEND_TO[:10]:
+                    if self._has_networks(n) or not (self._loot_base / n).is_dir():
+                        lost.add(n)               # not there now: may be restored later
+            lost &= self._uploaded_sessions
+        before = self._uploaded_sessions
+        self._uploaded_sessions = before - lost
+        self._resent.add(RESEND_ID)
+        if not self._save_state():                # nothing changed; next start retries
+            self._uploaded_sessions = before
+            self._resent.discard(RESEND_ID)
+            self._state_unsaved = False
+            return
+        n = sum(map(self._has_networks, lost))
+        if n:
+            self._log("WDGWars: the portal may have lost networks sent Dec 19-24", "warn")
+            self._log(f"WDGWars: {n} session(s) queued again - run WDGWars Sync", "warn")
 
     @property
     def configured(self) -> bool:
@@ -375,8 +544,11 @@ class PortalSync:
                 return False
         except Exception:
             pass
-        self._uploaded_sessions.add(session_dir.name)
-        self._save_state()
+        with self._state_lock:
+            if not session_dir.is_dir():
+                return True                       # deleted while it was being sent
+            self._uploaded_sessions.add(session_dir.name)
+            self._save_state()
         return True
 
     # ------------------------------------------------------------------
@@ -732,16 +904,17 @@ class PortalSync:
                 self._log("WDGWars: no API key. Add WARDRIVE_API_KEY to secrets.conf, "
                           "or use ADDONS > WDGWars Pair.", "warn")
             return
-        if self._uploading:
-            self._log("WDGWars: upload already in progress...", "warn")
-            return
-        sessions = self._pending_sessions()
-        if not all_sessions and sessions:
-            sessions = sessions[-1:]
-        if not sessions:
-            self._log("WDGWars: nothing new to upload.", "tx")
-            return
-        self._uploading = True
+        with self._state_lock:
+            if self._uploading:
+                self._log("WDGWars: upload already in progress...", "warn")
+                return
+            sessions = self._pending_sessions()
+            if not all_sessions and sessions:
+                sessions = sessions[-1:]
+            if not sessions:
+                self._log("WDGWars: nothing new to upload.", "tx")
+                return
+            self._uploading = True
         threading.Thread(target=self._upload_worker, args=(sessions,),
                          daemon=True).start()
 
