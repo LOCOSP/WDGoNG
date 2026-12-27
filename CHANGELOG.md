@@ -12,6 +12,41 @@ minor versions.
 
 ---
 
+## [0.16.0] — 2026-12-28
+
+### Added
+
+- **Device Watch: the game tells you what is around you.** While the game runs it listens for Bluetooth devices in the background, with nothing to switch on, and recognises trackers (AirTag and other Find My tags, SmartTag, Google Find Hub, Tile, Chipolo), drones that broadcast Remote ID, camera glasses, body and licence-plate cameras, Flipper Zero, serial modules, beacons, headphones, watches, phones and more. ADDONS > Device Watch lists them with the reason for each guess.
+  - **Alerts** for the ones that matter, such as a tracker that is away from its owner, and a louder one when the same tracker travels with you.
+  - **Fox hunt** any device with `H`: warmer, colder, right here.
+  - **Make a lost tracker ring** with `R`. Offered only for trackers that report being away from their owner and support it (AirTag, Find My, Find Hub). This follows the published specifications and has not been tried on a real tag yet, so tell us how it goes.
+  - **Watch** or **ignore** a device with `W` / `I`, and browse the log of what was seen.
+  - **Every find is tagged with its GPS position** when there is a fix: the place where its signal was strongest, with the accuracy. The device card shows it, and cameras, drones, camera glasses, hacking tools and lost trackers get a marker on the map (cameras for 30 days, the rest for a day). `I` on the device card hides one.
+  - **One device, one entry.** Phones, tags and glasses change their address every few minutes; when the game can tell that it is still the same one, it keeps one entry, one history and one alert, and a hunt goes on. What cannot be told apart is counted together in the log.
+  - It steps aside by itself when something else needs Bluetooth or when you press STOP, and comes back once the game is idle. `O` on its screen turns it off for good.
+  - The log stays on your device (`loot/devices.db`) and is never uploaded. Old entries are deleted: other people's phones after 2 days, recognised devices after 30.
+- **Radar view.** `G` now cycles three views: map, radar, clean. The radar view turns the map off and keeps the range rings, compass and sweep on a dark screen, with or without ADS-B running. Captured networks show as small blips there. The clean view is the old map-off view, now one more press away.
+
+### Changed
+
+- **One reward per network.** A network or Bluetooth device earns its XP once per session, as soon as it is saved, whether a scan or wardriving found it first. Repeating the same scan no longer pays again.
+- **The game uses less battery.** The screen is redrawn only as often as needed (20 or 30 times a second when no key is pressed, 60 while you use the keyboard), and a map that stands still is drawn once and reused. On a uConsole CM5 with the map standing still, the compute module went from 3.46 W to 2.94 W; it needs 2.6 W with the game closed. With the keyboard in use the same map now runs at 60 fps instead of 39.
+- **Fewer disk writes while wardriving.** New networks are still written at once. So are the first position and the first name of a network. A stronger signal of a network that is already saved is written within about 10 seconds instead of rewriting the whole file each time, so a sudden power cut can lose only the last seconds of such updates.
+- **STOP also silences the proximity radio.** Turn it back on in ADDONS > Proximity or with `O` on the Prox Radar screen. After a restart it follows your saved choice.
+- **ADS-B scope:** the rings stay centred on you when you pan the map, they are drawn as smooth circles, and they go below 1 km when zoomed in.
+
+### Fixed
+
+- **Bluetooth helpers no longer stay behind when the game crashes or is killed.** They kept scanning in the background and used battery until a restart. Now they end by themselves within a few seconds.
+- **A full or failing disk no longer costs data silently.** Networks, first positions, XP and badges the disk refused are kept in memory and written as soon as it works again; the game says so, and warns before you quit with unsaved data. An update or a restore waits until everything is saved. Backups and uploads write the newest data first, and a backup made while driving no longer cuts a file in half.
+- **XP and badges earned before the first capture of a fresh install are no longer lost** when the first session starts.
+- **A wardrive file cut off by a power loss is repaired.** The damaged record is set aside in `wardriving.csv.damaged` instead of swallowing the networks saved after it.
+- **Backup and restore are safer.** A backup is confirmed only once it is really on the card, a file the restore would refuse is left out and named, mesh settings can be restored on their own, and a restore that fails keeps your previous undo copy.
+- **Proximity files moved out of the shared `/tmp`.** Another account on the device could have used them to freeze the game. They now live in a private folder.
+- **Proximity and other Bluetooth features no longer fight over the adapter.** Turned on during a Bluetooth scan, it starts when the scan ends.
+
+---
+
 ## [0.15.5] — 2026-12-25
 
 ### Fixed

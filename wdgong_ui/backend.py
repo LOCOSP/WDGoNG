@@ -15,13 +15,17 @@ Env overrides:
 """
 
 import collections
+import contextlib
 import csv
 import datetime
+import errno
 import json
 import math
 import os
 import re
+import stat
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import CancelledError
@@ -167,6 +171,62 @@ def _snapshot(coll):
     return []
 
 
+def _raise(exc):
+    if not isinstance(exc, FileNotFoundError):       # deleted meanwhile: nothing to add
+        raise exc
+
+
+def _tar_file(tar, path, arcname, admit=lambda info: True) -> None:
+    """Add one regular file as it is at this moment: size and content come from the same
+    open file, so one that is replaced or grows meanwhile is still whole in the archive.
+    Links are skipped (a restore refuses them), so are files that vanished and those
+    that admit(info) turns down."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENXIO):
+            return
+        raise
+    with os.fdopen(fd, "rb") as f:
+        # Something may be rewriting it in place right now: wait until it is still.
+        for _ in range(8):
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or abs(time.time() - st.st_mtime) > 1.0:
+                break
+            time.sleep(0.25)
+            now = os.fstat(f.fileno())
+            if (now.st_size, now.st_mtime_ns) == (st.st_size, st.st_mtime_ns):
+                break
+        info = tar.gettarinfo(arcname=arcname, fileobj=f)
+        if info is not None and info.isreg() and admit(info):
+            tar.addfile(info, f)
+
+
+def _write_file(path, text: str) -> None:
+    """Replace a small text file in one step: a reader sees the old or the new one, and
+    so does the next start after a power loss. Keeps its owner and mode."""
+    path = str(path)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(path) or ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            try:
+                st = os.stat(path)
+                os.fchmod(f.fileno(), stat.S_IMODE(st.st_mode))
+                os.fchown(f.fileno(), st.st_uid, st.st_gid)
+            except OSError:
+                pass
+            f.write(text)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+
+
+AIR_IDLE_S = 15.0                 # after STOP the device watch listens again when idle this long
+
+
 class Backend:
     """Owns the shared AppState + managers and exposes simple data for the UI."""
 
@@ -185,6 +245,26 @@ class Backend:
         self.term: list[tuple[str, str, str]] = []   # (hh:mm:ss, text, kind)
         self._mode = "idle"             # routing for incoming serial: scan|sniffer|idle
         self._last_recalc = 0.0
+        self._prox_held = False         # proximity silenced by STOP (see prox_hold)
+        self._held_t = 0.0              # time.monotonic() of the last STOP
+        self._air = None                # device watch: AirLog
+        self._air_pts = (float("-inf"), [])
+        self._air_retry = 0.0
+        self._air_pref = None
+        self._ringing = ("", "")        # (address, answer) of the tracker being rung
+        self._ring_proc = None
+        self._air_near = (float("-inf"), [])
+        self._prox_busy = set()         # who uses hci0 now instead of proximity
+        self._prox_lock = threading.RLock()     # start / stop / pause of the proximity radio
+        self._disk_warned = 0.0         # time.monotonic() of the last "disk refuses writes" line
+        self._quit_warned = None        # (time.monotonic(), error) of the last refused quit
+        self._sess_recovered = 0        # how often that write succeeded after a refusal
+        self._wd_paid = set()           # (MAC, Type) already rewarded by an ordinary scan
+        self._sess_err = ""             # progress earned without a session could not be written
+        self._badges_owed = set()       # badges the disk refused
+        self._wd_uncounted = {}         # networks waiting for the disk: counted once saved
+        self._restart_retry = 0.0       # time.monotonic() before which restart_ok() waits
+        self._sess_retry = 0.0          # time.monotonic() of the last try to open a session
         self._rabbits: list = []         # WDGWars white-rabbit targets (enriched)
         self._rabbits_t = 0.0            # last /api/rabbits fetch time
         self._rabbits_fetching = False
@@ -481,6 +561,8 @@ class Backend:
             lm = LootManager.__new__(LootManager)
             lm._base = p.parent
             lm._db_path = p
+            lm._db_lock = threading.RLock(); lm._db_dirty = lm._wd_dirty = False
+            lm._wd_wait = {}; lm.recovered = 0; lm.disk_error = ""
             lm._fix_adsb_counts(db)                 # recount + recalc totals + flag + atomic save
         except Exception:
             pass
@@ -490,8 +572,17 @@ class Backend:
         """Read loot/loot_db.json totals + xp + badges without touching the dir."""
         try:
             p = Path(app_dir) / "loot" / "loot_db.json"
-            with open(p, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
+            for left in (2, 1, 0):
+                try:
+                    with open(p, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                    break
+                except FileNotFoundError:
+                    raise
+                except OSError:                  # a passing read error must not cost the XP
+                    if not left:
+                        raise
+                    time.sleep(0.2)
             totals = dict(data.get("totals", {}) or {})
             totals.setdefault("sessions", len(data.get("sessions", {})))
             try:
@@ -555,11 +646,12 @@ class Backend:
                 with self._loot_lock:            # serialise with other loot-db writers
                     self.loot.save_badge(badge)
             except Exception:
-                pass
+                self._badges_owed.add(badge)
         else:
             # Earned before any write session exists: persist to the top-level
             # loot db so the badge is not lost on quit.
-            self._persist_sessionless(badge=badge)
+            if not self._persist_sessionless(badges=(badge,)):
+                self._badges_owed.add(badge)
 
     # ------------------------------------------------------------------
     # WDGWars portal sync (community server) — NG's headless uploader
@@ -610,10 +702,81 @@ class Backend:
         except Exception:
             pass
 
+    def _loot_on_disk(self, what: str) -> bool:
+        """Before anything reads the session files: write what is still in memory.
+        On a disk error say so and return False."""
+        try:
+            with self._loot_lock:
+                loot = self.loot
+                if not loot:
+                    return True
+                done = loot.flush_wardrive()
+        except Exception:
+            done = False
+        if not done:
+            self._term("%s: the newest network updates are not on the disk yet (%s)"
+                       % (what, loot.disk_error or "write error"), "err")
+        return done
+
+    def _disk_error(self) -> str:
+        return (self.loot.disk_error if self.loot else "") or self._sess_err
+
+    def _save_all(self) -> bool:
+        """Every bit of progress still in memory goes to the disk now. False: something
+        did not fit; it stays in memory and is tried again."""
+        try:
+            with self._loot_lock:
+                # Again when only a part got through: networks that reached the disk late
+                # still have to be counted and their XP saved.
+                for _ in range(2):
+                    done = self.loot.flush_wardrive() if self.loot else True
+                    self._wd_count_saved()           # may add XP, so before the totals
+                    done = self._save_xp() and done
+                    if self.loot:
+                        done = self.loot.persist() and done
+                    if done:
+                        self._quit_warned = None     # a later error warns again
+                        break
+                return done
+        except Exception:
+            return False
+
+    def quit_ok(self) -> bool:
+        """Called when the player confirms quitting. False if the disk refuses the last
+        data: they can free some space first, or quit again right away and lose it."""
+        if self._save_all():
+            return True
+        now, err = time.monotonic(), self._disk_error()
+        # The second time counts only for the SAME failure: not after another kind of
+        # error, nor when the refused data was saved meanwhile and this is new data.
+        # (the text after the first ':' may name a temporary file)
+        which = (err.split(":")[0], self._sess_recovered + (self.loot.recovered if self.loot else 0))
+        if self._quit_warned and now - self._quit_warned[0] < 30.0 and self._quit_warned[2] == which:
+            return True
+        self._quit_warned = (now, err, which)
+        msg = "NOT SAVED: disk error (%s). Free some space, or quit again to drop it" % (err or "write")
+        self._term("[LOOT] " + msg, "err"); self.set_status(msg)
+        return False
+
+    def restart_ok(self) -> bool:
+        """An update / restore wants to relaunch the game: only once everything is saved.
+        Asked every frame, so it tries every 5 s."""
+        now = time.monotonic()
+        if now < self._restart_retry:
+            return False
+        if self._save_all():
+            return True
+        self._restart_retry = now + 5.0
+        self.set_status("Restart waits, data not saved: disk error (%s)" % (self._disk_error() or "write"))
+        return False
+
     def wdgwars_sync(self) -> None:
         """Upload pending loot sessions to the WDGWars portal (background thread)."""
         p = self._portal_sync()
         if p is not None:
+            # after a disk error the older rows still go; the running session stays
+            # pending either way, so the newer ones are offered at the next sync
+            self._loot_on_disk("WDGWars Sync")
             p.sync(all_sessions=True)
 
     def wdgwars_profile(self) -> None:
@@ -859,56 +1022,71 @@ class Backend:
     def gs_decay(self) -> list:
         return self._gs_decay
 
-    def _persist_sessionless(self, xp=None, badge=None) -> None:
+    def _persist_sessionless(self, xp=None, badges=()) -> bool:
         """Write xp/badges straight to loot/loot_db.json when there is no write
         session yet, so progress earned before the first capture (e.g. 50 XP on the
         historical-points map) survives a quit. A LootManager built later loads this
-        file in its constructor, so the state reconciles. Atomic (tmp + fsync + rename)."""
-        if not HAVE_BACKEND or getattr(self, "_loot_frozen", False):
-            return                               # a restore is replacing loot/ - don't write over it
+        file in its constructor, so the state reconciles. Atomic (tmp + fsync + rename).
+        False: the disk refused it, the caller tries again."""
+        if not HAVE_BACKEND:
+            return True
         p = Path(self._app_dir) / "loot" / "loot_db.json"
         try:
             with self._loot_lock:
+                if getattr(self, "_loot_frozen", False):
+                    return True                  # a restore is replacing loot/ - don't write over it
                 try:
                     with open(p, "r", encoding="utf-8") as fh:
                         db = json.load(fh)
                     if not isinstance(db, dict):
                         db = {}
-                except Exception:
+                except FileNotFoundError:
+                    db = {}                      # none yet; unreadable -> try again
+                except ValueError:               # not JSON: keep it aside, start a new one
+                    os.replace(p, p.with_name("loot_db.json.bad"))
                     db = {}
-                changed = False
-                if xp is not None and db.get("xp") != int(xp):
+                changed = bool(self._sess_err)
+                if xp is not None and int(xp) > int(db.get("xp") or 0):
                     db["xp"] = int(xp); changed = True
-                if badge is not None:
-                    badges = set(db.get("badges", []))
-                    if badge not in badges:
-                        badges.add(badge); db["badges"] = sorted(badges); changed = True
+                have = set(db.get("badges", []))
+                if not have.issuperset(badges):
+                    db["badges"] = sorted(have.union(badges)); changed = True
                 if not changed:
-                    return
+                    self._sess_err = ""
+                    return True
                 p.parent.mkdir(parents=True, exist_ok=True)
                 tmp = p.with_suffix(".tmp")
                 with open(tmp, "w", encoding="utf-8") as fh:
                     json.dump(db, fh)
                     fh.flush(); os.fsync(fh.fileno())
                 tmp.replace(p)
-        except Exception:
-            pass
+                self._sess_recovered += bool(self._sess_err)
+                self._sess_err = ""
+                return True
+        except Exception as exc:
+            self._sess_err = str(exc) or "write error"
+            return False
 
-    def _save_xp(self) -> None:
-        if not self._xp_dirty:
-            return
-        if self.loot:
-            try:
-                with self._loot_lock:            # serialise with other loot-db writers
-                    self.loot.save_xp(self._xp)
-                self._xp_dirty = False
-            except Exception:
-                pass
-        else:
-            # No write session yet: persist to the top-level loot db so a quit
-            # right after a map/XP gain does not lose it.
-            self._persist_sessionless(xp=self._xp)
-            self._xp_dirty = False
+    def _save_xp(self) -> bool:
+        """XP and badges not saved yet. False: the disk refused them, they stay owed."""
+        try:
+            with self._loot_lock:                # serialise with other loot-db writers
+                if not self._xp_dirty and not self._badges_owed:
+                    return True
+                xp, owed = self._xp, set(self._badges_owed)
+                if self.loot:                    # from here on the manager retries by itself
+                    self.loot.save_xp(xp)
+                    for b in owed:
+                        self.loot.save_badge(b)
+                    self._sess_err = ""
+                elif not self._persist_sessionless(xp=xp, badges=owed):
+                    # No write session yet: straight to the top-level loot db
+                    return False
+                self._badges_owed -= owed
+                self._xp_dirty = self._xp != xp
+                return True
+        except Exception:
+            return False
 
     def ensure_session(self) -> None:
         """Lazily start a real loot write-session (first actual capture only).
@@ -938,6 +1116,10 @@ class Backend:
                     self._term("loot session inactive (disk full/unwritable?) - not recording", "warn")
                     return
                 self._wd_seen = set()            # one "seen" set per loot session
+                self._wd_uncounted = {}
+                self._wd_paid = set()
+                self._xp = max(self._xp, int(lm.load_xp() or 0))    # unreadable at the start?
+                self._badges |= lm.load_badges()
                 self.loot = lm                   # publish only a live manager
                 self._term("loot capture session started", "ok")
             except Exception as exc:
@@ -1195,11 +1377,20 @@ class Backend:
                 p.show_profile()
         # proximity needs a periodic tick to drive its BLE scan/cadence
         _px = self._mgrs.get("prox")
-        if _px is not None and getattr(_px, "enabled", False):
+        if (_px is not None and (_px.enabled or _px.devices)
+                and self._prox_lock.acquire(blocking=False)):      # busy: next frame
             try:
                 _px.tick()
             except Exception:
                 pass
+            finally:
+                self._prox_lock.release()
+        try:
+            self._air_poll()
+        except Exception as exc:
+            if time.monotonic() - self._disk_warned > 30.0:
+                self._disk_warned = time.monotonic()
+                self._term("[WATCH] %s" % exc, "warn")
         # drain host-side subsystem events into the terminal
         for key in ("sdr", "subghz", "watch", "prox", "lora"):
             m = self._mgrs.get(key)
@@ -1239,14 +1430,24 @@ class Backend:
             except Exception:
                 pass
         now = time.time()
-        if self.loot and self.loot.active and now - self._last_recalc > 3.0:
+        _mono = time.monotonic()                 # the wall clock may jump (GPS / NTP)
+        if self.loot and self.loot.active and _mono - self._last_recalc > 10.0:
             try:
                 with self._loot_lock:            # serialise with mesh/radio-thread writers
                     self.loot.update_session_loot()
+                    self._wd_count_saved()
             except Exception:
                 pass
-            self._last_recalc = now
-        if self._xp_dirty and now - self._last_xp_save > 5.0:
+            self._last_recalc = _mono
+        _err = self._disk_error()
+        if _err and _mono - self._disk_warned > 30.0:
+            self._disk_warned = _mono
+            lost = self.loot.wd_dropped if self.loot else 0
+            self._term("[LOOT] the disk refuses writes (%s) - kept in memory, trying again%s"
+                       % (_err, ", %d networks over the limit LOST" % lost if lost else ""), "err")
+        if self._quit_warned and self._quit_warned[1] and not _err:
+            self._quit_warned = None             # that error is over: the next one warns again
+        if (self._xp_dirty or self._badges_owed) and now - self._last_xp_save > 5.0:
             self._save_xp()
             self._last_xp_save = now
 
@@ -1309,8 +1510,11 @@ class Backend:
         # so a relaunch restarts proximity if it was enabled.
         try:
             _px = self._mgrs.get("prox")
-            if _px is not None:
-                _px.shutdown()
+            with self._prox_lock:
+                self._prox_held = True         # nothing may start it again now
+                self._ring_kill()
+                if _px is not None:
+                    _px.shutdown()
         except Exception:
             pass
         if modules in ("off", "restore"):
@@ -1355,8 +1559,14 @@ class Backend:
         except Exception:
             pass
         try:
-            if self.loot:
-                self.loot.close()
+            if self._air is not None:
+                self._air.close()
+        except Exception:
+            pass
+        try:
+            self._save_all()                 # what the stopping jobs still brought
+            if self.loot and self.loot.close() is False:
+                print("[LOOT] not everything could be saved: %s" % self.loot.disk_error, file=sys.stderr)
         except Exception:
             pass
 
@@ -1499,7 +1709,8 @@ class Backend:
         # raw serial log, exactly like the OG game.
         if self.loot:
             try:
-                self.loot.log_serial(self._redact(line))
+                with self._loot_lock:
+                    self.loot.log_serial(self._redact(line))
             except Exception:
                 pass
         # Firmware crash watch
@@ -1568,13 +1779,9 @@ class Backend:
             if not any(d[0] == mac for d in self.ble_devices):
                 self.ble_devices.append((mac, rssi, rest[:24], tag))
                 self.ble_devices[:] = self.ble_devices[-300:]
-                self.gain_xp(1)
-                if self.loot:
-                    try:
-                        with self._loot_lock:
-                            self.loot.save_bt_device(mac, int(rssi), rest[:24], tag == "AirTag", tag == "SmartTag")
-                            self.loot.save_wardriving_bt(mac, int(rssi), rest[:24])
-                    except Exception: pass
+                self._scan_found(mac, "BLE", 1, lambda loot: (
+                    loot.save_bt_device(mac, int(rssi), rest[:24], tag == "AirTag", tag == "SmartTag"),
+                    loot.save_wardriving_bt(mac, int(rssi), rest[:24])))
                 if self._wardrive:   # continuous BT wardrive -> flowing log
                     self._term("[BLE] %-17s %sdBm %s" % (mac, rssi, (rest[:16] or tag)), "raw")
             return
@@ -1599,13 +1806,9 @@ class Backend:
             if not any(d[0] == mac for d in self.ble_devices):
                 self.ble_devices.append((mac, rssi, name[:24], tag))
                 self.ble_devices[:] = self.ble_devices[-80:]
-                self.gain_xp(10)
-                if self.loot:
-                    try:
-                        with self._loot_lock:
-                            self.loot.save_bt_device(mac, int(rssi), name, tag == "AirTag", tag == "SmartTag")
-                            self.loot.save_wardriving_bt(mac, int(rssi), name)
-                    except Exception: pass
+                self._scan_found(mac, "BLE", 10, lambda loot: (
+                    loot.save_bt_device(mac, int(rssi), name, tag == "AirTag", tag == "SmartTag"),
+                    loot.save_wardriving_bt(mac, int(rssi), name)))
                 if self._wardrive:   # continuous BT wardrive -> flowing log
                     self._term("[BLE] %-17s %sdBm %s" % (mac, rssi, (name[:16] or tag)), "raw")
             return
@@ -1653,15 +1856,10 @@ class Backend:
                     if dup >= 0:
                         del self.state.networks[dup]
                     else:
-                        self.gain_xp(2)
                         if self._wardrive:   # growing wardrive log: only new networks
                             self._term("[WiFi] %-20s ch%-3s %sdBm"
                                        % ((net.ssid or "<hidden>")[:20], net.channel, net.rssi), "raw")
-                    if self.loot:
-                        try:
-                            with self._loot_lock:
-                                self.loot.save_wardriving_network(net)
-                        except Exception: pass
+                    self._scan_found(net.bssid, "WIFI", 2, lambda loot: loot.save_wardriving_network(net))
                     return
             except Exception:
                 pass
@@ -2870,7 +3068,7 @@ class Backend:
         if not getattr(self, "_ble_prox_paused", False):
             self._ble_prox_paused = True
             try:
-                self.prox_pause()
+                self.prox_pause("ble")
             except Exception:
                 pass
 
@@ -2880,7 +3078,7 @@ class Backend:
         if getattr(self, "_ble_prox_paused", False):
             self._ble_prox_paused = False
             try:
-                self.prox_resume()
+                self.prox_resume("ble")
             except Exception:
                 pass
 
@@ -3138,46 +3336,101 @@ class Backend:
                     return
             except Exception:
                 pass
-        if persist and stamp is not None:
-            # M3: a write that did not happen earns nothing (no XP, no 'seen')
-            if not self.loot:
-                return "failed"
+        if persist:
+            # A network that is not on the disk earns nothing (no XP, no 'seen') until it is
+            if not self.loot and time.monotonic() - self._sess_retry > 30.0:
+                self._sess_retry = time.monotonic()
+                self.ensure_session()               # e.g. the disk was full at the start
             try:
                 with self._loot_lock:
-                    if not stamp["guard"]():        # the run was stopped / replaced meanwhile
-                        return "closed"
-                    res = self.loot.append_wardrive_observed(line, stamp["pos"], stamp["seen"])
+                    loot = self.loot                # a restore may have detached it meanwhile
+                    if not loot:
+                        return "failed" if stamp else None
+                    if stamp is None:
+                        loot.append_wardrive_wigle(line)   # stamps host GPS + time, dedups
+                    else:
+                        if not stamp["guard"]():    # the run was stopped / replaced meanwhile
+                            return "closed"
+                        status = loot.append_wardrive_observed(line, stamp["pos"], stamp["seen"])
+                    state = loot.wardrive_state(mac, parts)
+                    if state != "saved":
+                        if state == "waiting" and seen_key not in self._wd_seen:
+                            self._wd_uncounted[seen_key] = (mac, parts, ssid, ch, rssi, is_bt, None)
+                        return "failed" if stamp else None
+                    owed = self._wd_uncounted.pop(seen_key, None)
+                    if status == "same" and seen_key not in self._wd_seen and owed is None:
+                        return "same"               # another path stored a stronger sighting: no XP here
+                    self._wd_count(seen_key, mac, ssid, ch, rssi, is_bt, persist)
+                    return status
             except Exception:
-                res = "failed"
-            if res not in ("written", "same"):
-                return "failed"                     # not on disk (a new AP earns nothing)
-            if res == "same" and seen_key not in self._wd_seen:
-                return "same"                       # another path stored a stronger sighting: no XP here
-            status = res
-        elif persist and self.loot:
-            try:
-                with self._loot_lock:
-                    self.loot.append_wardrive_wigle(line)   # stamps host GPS + time, dedups
-            except Exception:
-                pass
-        if seen_key in self._wd_seen:
-            return status                # re-observation: persisted, keep the live log clean
-        self._wd_seen.add(seen_key)
+                return "failed" if stamp else None
+        self._wd_count(seen_key, mac, ssid, ch, rssi, is_bt, persist)
+        return status
+
+    def _scan_found(self, mac, rtype, xp, save) -> None:
+        """A device from an ordinary scan: stored, and rewarded once per session - as soon
+        as it is on the disk, whichever path (scan, wardrive) brought it first."""
+        if not self.loot and time.monotonic() - self._sess_retry > 30.0:
+            self._sess_retry = time.monotonic()
+            self.ensure_session()
+        mac = str(mac).strip().upper()
+        key = (mac, rtype)
+        try:
+            with self._loot_lock:
+                loot = self.loot
+                if not loot:
+                    return
+                save(loot)
+                if key in self._wd_seen or key in self._wd_paid:
+                    return
+                state = loot.wardrive_state(mac, [rtype])
+                if state == "saved":
+                    self._wd_uncounted.pop(key, None)
+                    self._wd_paid.add(key)
+                    self.gain_xp(xp)
+                elif state == "waiting":
+                    self._wd_uncounted.setdefault(key, (mac, [rtype], "", "", "", rtype == "BLE", xp))
+        except Exception:
+            pass
+
+    def _wd_count_saved(self) -> None:
+        """Count the networks whose write failed at first and has succeeded since."""
+        if not self._wd_uncounted or not self.loot:
+            return
+        with self._loot_lock:
+            for key, (mac, parts, ssid, ch, rssi, is_bt, xp) in list(self._wd_uncounted.items()):
+                if self.loot.wardrive_state(mac, parts) != "saved":
+                    continue
+                self._wd_uncounted.pop(key, None)
+                if xp is not None:               # found by an ordinary scan
+                    if key not in self._wd_seen and key not in self._wd_paid:
+                        self._wd_paid.add(key)
+                        self.gain_xp(xp)
+                else:
+                    self._wd_count(key, mac, ssid, ch, rssi, is_bt, True)
+
+    def _wd_count(self, seen_key, mac, ssid, ch, rssi, is_bt, persist) -> None:
+        """First sighting of a network in this session: live list, XP and log line."""
+        with self._loot_lock:
+            if seen_key in self._wd_seen:
+                return                   # re-observation: persisted, keep the live log clean
+            self._wd_seen.add(seen_key)
+            paid = seen_key in self._wd_paid     # an ordinary scan had it first
         if is_bt:
             if not any(d[0] == mac for d in self.ble_devices):
                 self.ble_devices.append((mac, rssi, ssid[:24], ""))
                 self.ble_devices[:] = self.ble_devices[-300:]
-            if persist:
+            if persist and not paid:
                 self.gain_xp(1)
             self._term("[BLE] %-17s %sdBm %s" % (mac, rssi, ssid[:16]), "raw")
         else:
             if persist:
-                self.gain_xp(2)
+                if not paid:
+                    self.gain_xp(2)
                 self.earn_badge("wardriver")
             self._term("[WiFi] %-20s ch%-3s %sdBm"
                        % ((ssid or "<hidden>")[:20], ch, rssi), "raw")
         self.set_status("Wardrive: %d unique" % len(self._wd_seen))
-        return status
 
     # ------------------------------------------------------------------
     # Cluster-serial: the connected XIAO acts as the ESP-NOW core for a node
@@ -3270,6 +3523,7 @@ class Backend:
             p = self._portal_sync()
             if p is not None and p.configured:
                 self._term("[CLUSTER] auto-upload: WDGWars", "tx")
+                self._loot_on_disk("[CLUSTER] auto-upload")
                 p.sync(all_sessions=True)
         except Exception as exc:                     # noqa: BLE001
             self._term("[CLUSTER] auto-upload WDGWars: %s" % exc, "warn")
@@ -4052,6 +4306,7 @@ class Backend:
                 self.state.portal_running = False
         if worker and worker is not threading.current_thread():
             worker.join(timeout=1.0)
+        self.prox_hold()
         # stop any host-side subsystems we started
         for name in ("sdr", "lora", "dragon", "mitm", "subghz"):
             m = self._mgrs.get(name)
@@ -4069,6 +4324,12 @@ class Backend:
     def _mgr(self, name: str):
         """Lazily build + cache a manager. Heavy deps (scapy/bleak/SDR) import
         only on first use so a missing optional dep never breaks startup."""
+        if name == "prox":                   # autostart and a screen may ask at the same moment
+            with self._prox_lock:
+                return self._mgr_get(name)
+        return self._mgr_get(name)
+
+    def _mgr_get(self, name: str):
         if name in self._mgrs:
             return self._mgrs[name]
         # dragon/mitm capture the loot handle at CONSTRUCTION time, so the write
@@ -5124,7 +5385,7 @@ class Backend:
         try:
             self._mesh["mc_region"] = (getattr(self, "_mc_region", None)
                                        or self._mesh.get("mc_region"))
-            self._mesh_path().write_text(json.dumps(self._mesh))
+            _write_file(self._mesh_path(), json.dumps(self._mesh))
         except Exception:
             pass
 
@@ -5799,6 +6060,7 @@ class Backend:
                     return
                 loot_dir = Path(self._app_dir) / "loot"
                 self._term("[WiGLE] uploading wardriving sessions...", "tx")
+                self._loot_on_disk("[WiGLE]")      # the running session stays pending anyway
                 try:
                     active = self.loot._session.name if self.loot and self.loot._session else ""
                 except Exception:                    # noqa: BLE001
@@ -6393,10 +6655,31 @@ class Backend:
         if p is None:
             self._term("[PROX] manager unavailable", "warn"); return
         try:
-            p.toggle()
-            self._term("[PROX] " + ("ON" if getattr(p, "enabled", False) else "OFF"), "ok")
+            with self._prox_lock:
+                held, self._prox_held = self._prox_held, False
+                if getattr(p, "enabled", False) and not held:
+                    p.stop()
+                elif not getattr(p, "enabled", False):
+                    p.start(spawn=not self._prox_busy)
+                self._prox_apply(p)      # silenced by STOP: the toggle turns it back on
+                on, waits = p.enabled, bool(self._prox_busy)
+            self._term("[PROX] " + ("OFF" if not on else
+                                    "ON - starts when Bluetooth is free" if waits else "ON"), "ok")
         except Exception as exc:
             self._term(f"[PROX] {exc}", "warn")
+
+    def _prox_apply(self, p) -> None:
+        """Run or silence the radio to match: chosen on, not stopped by STOP, hci0 free.
+        The caller holds _prox_lock."""
+        if p is None or not (p.enabled or p.devices):
+            return
+        # After STOP proximity stays silent; the device watch, which only listens, comes
+        # back by itself once nothing has been started for a while.
+        silent = self._prox_held and (not p.devices or time.monotonic() - self._held_t < AIR_IDLE_S)
+        if silent or self._prox_busy or self._stopping:
+            p.pause()
+        else:
+            p.resume(quiet=self._prox_held)
 
     def _act_prox_view(self):
         self._mgr("prox")   # ensure built; the UI opens the radar screen
@@ -6404,6 +6687,188 @@ class Backend:
     # ---- proximity accessors for the radar screen ----
     def prox_ensure(self):
         return self._mgr("prox")
+
+    # ---- device watch: recognises Bluetooth devices around, in the background ----
+    def _air_file(self) -> str:
+        return os.path.join(os.path.expanduser("~/.watchdogs"), "device_watch")
+
+    def air_on(self) -> bool:
+        """The player's choice; on unless switched off."""
+        if self._air_pref is None:
+            try:
+                with open(self._air_file()) as f:
+                    self._air_pref = f.read().strip() != "0"
+            except OSError:
+                self._air_pref = True
+        return self._air_pref
+
+    def air_toggle(self) -> None:
+        on = self._air_pref = not self.air_on()
+        try:
+            os.makedirs(os.path.dirname(self._air_file()), exist_ok=True)
+            with open(self._air_file(), "w") as f:
+                f.write("1" if on else "0")
+        except OSError as exc:
+            self._term("[WATCH] choice not saved: %s" % exc, "warn")
+        self._thread(self._air_apply, "airwatch")
+        self._term("[WATCH] device watch " + ("ON" if on else "OFF"), "ok")
+
+    def _air_apply(self) -> None:
+        p = self._mgr("prox")
+        if p is None:
+            return
+        with self._prox_lock:
+            if self._stopping or p.devices == self.air_on():
+                return
+            if p.enabled and not p.paused:
+                p.pause(); p.watch_devices(self.air_on(), spawn=False)      # restart the scanner
+            else:
+                p.watch_devices(self.air_on(), spawn=False)
+            self._prox_apply(p)
+
+    def _air_log(self):
+        if self._air is None and time.monotonic() >= self._air_retry:
+            self._air_retry = time.monotonic() + 30.0
+            if getattr(self, "_loot_frozen", False):
+                return None
+            from watchdogs.air_log import AirLog
+            folder = os.path.join(self._app_dir, "loot")
+            os.makedirs(folder, exist_ok=True)
+            self._air = AirLog(os.path.join(folder, "devices.db"))
+        return self._air
+
+    def _air_poll(self) -> None:
+        """Every frame, cheap: take the last second's devices and announce what matters."""
+        p = self._mgrs.get("prox")
+        if p is None or not p.devices:
+            return
+        if p.paused and self._prox_held and not self._prox_busy and self._prox_lock.acquire(blocking=False):
+            try:
+                self._prox_apply(p)              # STOP long enough ago: listen again
+            finally:
+                self._prox_lock.release()
+        batch = p.heard()
+        if not batch:
+            return
+        air = self._air_log()
+        if air is None:
+            return
+        wl = self._wl_mgr()
+        if wl is not None:
+            batch = [b for b in batch if isinstance(b, dict) and not wl.is_blocked(str(b.get("a", "")))]
+        pos, g = None, self.gps
+        try:
+            if g is not None and g.has_valid_fix:
+                f = g.fix
+                pos = (round(f.latitude, 7), round(f.longitude, 7),
+                       round(f.hdop * 5.0, 1) if 0 < f.hdop < 99 else None)
+        except Exception:
+            pass
+        with self._loot_lock:                    # a restore closes the log under it
+            news = air.feed(batch, pos)
+        for kind, title, text in news:
+            self._term("[WATCH] " + (text if text.startswith(title) else "%s: %s" % (title, text)), "warn")
+            self.set_status(text[:1].upper() + text[1:])
+            self._notify_pulse = "emergency" if kind in ("tracker", "follow") else "mesh"
+
+    def air_state(self) -> tuple:
+        """(word, "ok" | "warn" | "off") for the screen."""
+        p = self._mgrs.get("prox")
+        if not self.air_on():
+            return "OFF", "off"
+        if p is None or not p.devices:
+            return "STARTING", "warn"
+        if self._prox_busy:
+            return "WAITS - BLUETOOTH IN USE", "warn"
+        if p.paused:
+            return "STOPPED - BACK SOON", "warn"
+        return ("LISTENING", "ok") if p.running() else ("STARTING", "warn")
+
+    def air_devices(self) -> list:
+        now = time.monotonic()
+        if now - self._air_near[0] > 0.5:
+            self._air_near = (now, self._air.around() if self._air else [])
+        return self._air_near[1]
+
+    def air_points(self) -> list:
+        """Finds for the map (see AirLog.points), looked up every 2 s."""
+        now = time.monotonic()
+        if now - self._air_pts[0] > 2.0:
+            air = self.air_log()
+            self._air_pts = (now, air.points() if air else [])
+        return self._air_pts[1]
+
+    def air_log(self):
+        try:
+            return self._air_log()
+        except Exception:
+            return None
+
+    def air_can_ring(self, d) -> bool:
+        """Only a tracker that says itself that its owner is away."""
+        from watchdogs import air_id
+        return (d is not None and d.kind in ("airtag", "findmy", "findhub", "tracker")
+                and d.state == air_id.SEPARATED and time.monotonic() - d.seen < 60.0)
+
+    def air_ring(self, d) -> None:
+        """The player asked: make this lost tracker play its sound."""
+        if self._ring_proc is not None or self._ringing[1].startswith("connecting") or not self.air_can_ring(d) or self._prox_busy:
+            return
+        addr, title = d.addr, d.title()
+        self._ringing = (addr, "connecting - stay close")
+        held = self._held_t
+
+        def run():
+            import subprocess
+            self.prox_pause("ring")
+            try:
+                script = os.path.join(self._app_dir_code(), "watchdogs", "proximity", "ring.py")
+                env = {k: v for k, v in os.environ.items() if k not in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")}
+                with self._prox_lock:            # STOP (prox_hold) either ends it or comes first
+                    if self._stopping or self._held_t != held:
+                        raise InterruptedError("stopped")
+                    self._ring_proc = subprocess.Popen(
+                        [sys.executable, script, addr], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        stdin=subprocess.DEVNULL, text=True, env=env)
+                out = self._ring_proc.communicate(timeout=60)[0]
+                if self._stopping or self._held_t != held:
+                    raise InterruptedError("stopped")
+                res = str(json.loads(out.strip().splitlines()[-1])["result"])
+            except Exception as exc:
+                res = "stopped" if isinstance(exc, InterruptedError) else "error: %s" % (str(exc) or type(exc).__name__)
+            finally:
+                self._ring_kill()
+                self._ring_proc = None
+                self.prox_resume("ring")
+            say = {"rings": "it accepted: listen", "sent": "command sent: listen",
+                   "refused": "it refused - its owner may be near",
+                   "no sound service": "this one cannot be rung", "stopped": "stopped"}.get(res, "no contact - move closer")
+            self._ringing = (addr, say)
+            self._term("[WATCH] ring %s: %s%s" % (title, say, " (%s)" % res if res.startswith("error") else ""),
+                       "ok" if res in ("rings", "sent") else "warn")
+        self._thread(run, "ring")
+
+    def air_ringing(self, addr) -> str:
+        return self._ringing[1] if self._ringing[0] == addr else ""
+
+    def _ring_kill(self) -> None:
+        """End the ringing helper. SIGTERM first so it can drop the Bluetooth link and the
+        tracker goes quiet; SIGKILL only if it will not stop in two seconds."""
+        p = self._ring_proc
+        if p is not None and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(2)
+            except Exception:
+                p.kill()
+                try:
+                    p.wait(1)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _app_dir_code() -> str:
+        return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
     def prox_autostart(self):
         """Run WDGWars proximity as a background service from launch (default ON;
@@ -6413,30 +6878,65 @@ class Backend:
                 p = self._mgr("prox")
                 if p is None:
                     return
-                if p.wanted() and not getattr(p, "enabled", False):
-                    p.start()
+                with self._prox_lock:
+                    if self._stopping:
+                        return
+                    if self.air_on() and not p.devices:
+                        p.watch_devices(True, spawn=False)
+                    if not p.wanted() or getattr(p, "enabled", False):
+                        self._prox_apply(p)
+                        return
+                    # STOP or a host Bluetooth job may have come first: then it waits
+                    free = not (self._prox_held or self._prox_busy)
+                    p.start(spawn=free)
+                    self._prox_apply(p)
+                if free:
                     self._term("[PROX] proximity service running in background", "ok")
             except Exception as exc:
                 self._term("[PROX] autostart: %s" % exc, "warn")
         self._thread(run, "proxauto")
 
-    def prox_pause(self):
-        """Yield hci0 to a host-BT operation (Watch/BLE-HID/RACE). The proximity peer
-        is killed but stays 'enabled' so prox_resume() brings it back."""
+    def prox_pause(self, who="watch"):
+        """Yield hci0 to a host-BT operation (Watch, host BLE scan). The proximity peer
+        is killed but stays 'enabled'; it comes back once every user has resumed."""
         try:
-            p = self._mgrs.get("prox")
-            if p is not None and getattr(p, "enabled", False) and not getattr(p, "paused", False):
-                p.pause()
+            with self._prox_lock:
+                self._prox_busy.add(who)
+                p = self._mgrs.get("prox")
+                was = p is not None and getattr(p, "enabled", False) and not getattr(p, "paused", False)
+                self._prox_apply(p)
+            if was:
                 self._term("[PROX] paused (BT in use)", "warn")
         except Exception:
             pass
 
-    def prox_resume(self):
+    def prox_hold(self):
+        """STOP: silence the proximity radio until the player turns it on again
+        ([O] / Proximity) or restarts the game. The saved on/off choice stays. Also
+        holds back an autostart that has not happened yet."""
+        try:
+            with self._prox_lock:
+                first, self._prox_held = not self._prox_held, True
+                self._held_t = time.monotonic()
+                self._ring_kill()
+                p = self._mgrs.get("prox")
+                on = p is not None and getattr(p, "enabled", False)
+                self._prox_apply(p)
+            if first and on and not self._stopping:
+                self._term("[PROX] stopped - turn it on again in ADDONS > Proximity", "warn")
+        except Exception:
+            pass
+
+    def prox_resume(self, who="watch"):
         """Give hci0 back to proximity once the host-BT operation is done."""
         try:
-            p = self._mgrs.get("prox")
-            if p is not None and getattr(p, "enabled", False) and getattr(p, "paused", False):
-                p.resume()
+            with self._prox_lock:
+                self._prox_busy.discard(who)
+                p = self._mgrs.get("prox")
+                was = p is not None and getattr(p, "enabled", False) and getattr(p, "paused", False)
+                self._prox_apply(p)
+                back = was and not p.paused
+            if back:
                 self._term("[PROX] resumed", "ok")
         except Exception:
             pass
@@ -6444,7 +6944,8 @@ class Backend:
     def prox_on(self) -> bool:
         if getattr(self, "_demo_prox", None):
             return True
-        p = self._mgrs.get("prox"); return bool(p and getattr(p, "enabled", False))
+        p = self._mgrs.get("prox")
+        return bool(p and getattr(p, "enabled", False) and not self._prox_held)
 
     def prox_rows(self) -> list:
         if getattr(self, "_demo_prox", None):
@@ -6463,8 +6964,8 @@ class Backend:
         if p is None:
             return ("OFF", "off", "------")
         try:
-            if getattr(p, "paused", False): st, sc = "HOLD (BT busy)", "warn"
-            elif not getattr(p, "enabled", False): st, sc = "OFF", "off"
+            if not getattr(p, "enabled", False): st, sc = "OFF", "off"
+            elif getattr(p, "paused", False) or p.quiet: st, sc = "HOLD (BT busy)", "warn"
             elif not p.fresh(): st, sc = "starting", "warn"
             else: st, sc = "ON", "ok"
             ident = p.my_ident() or "------"
@@ -6918,6 +7419,9 @@ class Backend:
                 secrets = os.path.join(self._app_dir, "secrets.conf")
                 mesh = str(self._mesh_path())
                 self._term("[DATA] exporting backup...", "tx")
+                if not self._save_all():
+                    raise OSError("the newest data could not be written (%s), free some space first"
+                                  % (self._disk_error() or "write error"))
                 # Create a UNIQUE private file on a fresh descriptor: O_EXCL (mkstemp)
                 # never follows a symlink or truncates an existing file, and 0600 keeps
                 # the bundled secrets.conf + chat identity unreadable to other accounts
@@ -6935,19 +7439,56 @@ class Backend:
                             os.fchown(fd, uid, gid)
                     except Exception:
                         pass
+                    left_out, entries = [], [0]
+
+                    def admit(info) -> bool:
+                        """The rules of the restore: a file it would refuse must not
+                        spoil the whole backup, it is left out and named."""
+                        if (not self._safe_backup_member(info)
+                                or len([p for p in info.name.split("/") if p]) > RESTORE_MAX_DEPTH):
+                            left_out.append(info.name)
+                            return False
+                        entries[0] += 1
+                        if entries[0] > RESTORE_MAX_MEMBERS:
+                            raise OSError("more than %d files in loot/" % RESTORE_MAX_MEMBERS)
+                        return True
+
                     rawf = os.fdopen(fd, "wb")
                     fd = -1                   # fdopen owns the descriptor now
                     with rawf:
-                        with tarfile.open(fileobj=rawf, mode="w:gz") as tar:
+                        # dereference: a hard link would be refused on restore
+                        with tarfile.open(fileobj=rawf, mode="w:gz", dereference=True) as tar:
                             if os.path.isdir(loot):
-                                tar.add(loot, arcname="loot")
-                            if os.path.isfile(secrets):
-                                tar.add(secrets, arcname="secrets.conf")
-                            # a link would be refused on restore and fail the whole restore
-                            if os.path.isfile(mesh) and not os.path.islink(mesh):
-                                tar.add(mesh, arcname=MESH_SETTINGS_NAME)
+                                for top, dirs, files in os.walk(loot, onerror=_raise):
+                                    arc = os.path.join("loot", os.path.relpath(top, loot))
+                                    info = tar.gettarinfo(top, os.path.normpath(arc))
+                                    if info is None or not info.isdir() or not admit(info):
+                                        dirs[:] = []
+                                        continue
+                                    tar.addfile(info)
+                                    dirs[:] = sorted(d for d in dirs
+                                                     if not os.path.islink(os.path.join(top, d)))
+                                    for f in sorted(files):
+                                        # the device log is a database: not while it is written
+                                        with (self._loot_lock if f == "devices.db" else contextlib.nullcontext()):
+                                            _tar_file(tar, os.path.join(top, f),
+                                                      os.path.normpath(os.path.join(arc, f)), admit)
+                            _tar_file(tar, secrets, "secrets.conf", admit)
+                            _tar_file(tar, mesh, MESH_SETTINGS_NAME, admit)
+                        if not entries[0]:
+                            raise OSError("there is nothing to back up yet")
+                        rawf.flush()
+                        os.fsync(rawf.fileno())
                     os.replace(tmp, final)    # atomic publish after the archive is closed
                     tmp = None
+                    dfd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(dfd)         # the new name is on the card too
+                    except OSError as exc:
+                        if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                            raise
+                    finally:
+                        os.close(dfd)
                 finally:
                     if fd != -1:
                         try: os.close(fd)
@@ -6958,6 +7499,10 @@ class Backend:
                 mb = os.path.getsize(final) / 1e6
                 self._backup_path = final
                 self._term("[DATA] backup saved: %s (%.1f MB)" % (final, mb), "ok")
+                if left_out:
+                    self._term("[DATA] NOT in the backup, rename to include: "
+                               + ", ".join(repr(n) for n in left_out[:5])
+                               + (" and %d more" % (len(left_out) - 5) if len(left_out) > 5 else ""), "warn")
             except Exception as exc:
                 self._term("[DATA] backup failed: %s" % exc, "warn")
             finally:
@@ -7018,20 +7563,21 @@ class Backend:
                 class _Stranded(Exception):
                     """A swap failed AND its undo failed: the old data sits at *.pre-restore."""
 
-                def _clear_undo(bak, is_dir):
-                    """Remove the previous *.pre-restore. A link is unlinked, never
-                    followed; only the loot/ undo copy may be a tree to delete, and it
-                    must really go (else move() would nest the old loot inside it)."""
-                    if os.path.islink(bak):
-                        os.remove(bak)
-                    elif not os.path.lexists(bak):
-                        return
-                    elif is_dir:
-                        if not os.path.isdir(bak):
-                            raise ValueError("unexpected file at %s - remove it first" % bak)
-                        shutil.rmtree(bak)
-                    else:
-                        os.remove(bak)               # a file; a dir here raises, as before
+                def _drop(path):
+                    """Delete an old undo copy. A link is unlinked, never followed."""
+                    if os.path.isdir(path) and not os.path.islink(path):
+                        shutil.rmtree(path)
+                    elif os.path.lexists(path):
+                        os.remove(path)
+
+                def _check_undo(bak, is_dir):
+                    """The previous *.pre-restore stays until the new data is in place:
+                    it only steps aside to *.pre-restore.old. Refuse anything odd there."""
+                    if os.path.lexists(bak) and not os.path.islink(bak) and os.path.isdir(bak) != is_dir:
+                        raise ValueError("unexpected %s at %s - remove it first"
+                                         % ("file" if is_dir else "folder", bak))
+                    if os.path.lexists(bak) and os.path.lexists(bak + ".old"):
+                        _drop(bak + ".old")          # left by a finished restore
 
                 # 1) Extract into a PRIVATE temp dir, member by member, validated.
                 tmpdir = tempfile.mkdtemp(prefix=".wdgo-restore-", dir=self._app_dir)
@@ -7058,8 +7604,9 @@ class Backend:
                 new_loot = os.path.join(tmpdir, "loot")
                 new_secrets = os.path.join(tmpdir, "secrets.conf")
                 new_mesh = os.path.join(tmpdir, MESH_SETTINGS_NAME)
-                if not (os.path.isdir(new_loot) or os.path.isfile(new_secrets)):
-                    raise ValueError("backup has no loot/ or secrets.conf")
+                if not (os.path.isdir(new_loot) or os.path.isfile(new_secrets)
+                        or os.path.isfile(new_mesh)):
+                    raise ValueError("backup has no loot/, secrets.conf or mesh settings")
                 loot_dir = os.path.join(self._app_dir, "loot")
                 sec_file = os.path.join(self._app_dir, "secrets.conf")
                 # Check the small files now, so a bad one is reported, not swapped in.
@@ -7101,21 +7648,35 @@ class Backend:
                         # ONLY copy of the old loot, never clear it
                         raise ValueError("loot/ is missing but loot.pre-restore exists - an earlier "
                                          "restore failed; rename loot.pre-restore back to loot first")
-                    # Clear the previous undo copy NOW, while the live session still
+                    # The undo copy must hold everything: what the disk refuses now would
+                    # be lost with the session.
+                    if not self._save_all():
+                        raise ValueError("the current data could not be saved first (%s)"
+                                         % (self._disk_error() or "write error"))
+                    # Check the previous undo copy NOW, while the live session still
                     # runs: if that fails, nothing has been stopped or touched yet.
-                    _clear_undo(loot_dir + ".pre-restore", True)
+                    _check_undo(loot_dir + ".pre-restore", True)
 
                     # 2) Freeze loot production + detach the live manager so neither
                     #    the periodic save nor the restart teardown can write its stale
                     #    db over the data we are about to restore. Only when loot/ is
                     #    replaced: a settings-only backup leaves the session running.
-                    self._loot_frozen = True
-                    froze = True
-                    old_mgr = self.loot
-                    self.loot = None
-                    if old_mgr is not None:
-                        try: old_mgr.close()     # its final write lands in the pre-restore undo
-                        except Exception: pass
+                    with self._loot_lock:            # no writer may slip in between
+                        if not self._save_all():
+                            raise ValueError("the current data could not be saved first (%s)"
+                                             % (self._disk_error() or "write error"))
+                        self._loot_frozen = True
+                        froze = True
+                        air, self._air = self._air, None
+                        if air is not None:
+                            air.close()              # its file is inside loot/
+                        old_mgr = self.loot
+                        self.loot = None
+                        # its final write lands in the pre-restore undo; under the lock, so
+                        # a late sighting finds no session instead of this one
+                        if old_mgr is not None and not old_mgr.close():
+                            raise ValueError("the current session could not be closed (%s)"
+                                             % (old_mgr.disk_error or "write error"))
 
                 # 3) Swap in, each piece with its own rollback. Validation already
                 #    passed, so this is the only step that mutates live data.
@@ -7128,15 +7689,20 @@ class Backend:
                             # only copy left, never clear it
                             raise ValueError("%s is missing but %s exists - rename it back first"
                                              % (os.path.basename(dst_path), os.path.basename(bak)))
-                        _clear_undo(bak, False)      # loot/'s was cleared before the freeze
+                        _check_undo(bak, False)      # loot/'s was checked before the freeze
                     had = os.path.lexists(dst_path)
-                    if had:
-                        # keep old data as undo; os.rename has an exact target (it fails
-                        # instead of nesting the old loot inside a reappeared copy)
-                        if is_dir:
+                    aside = had and os.path.lexists(bak)
+                    if aside:
+                        os.rename(bak, bak + ".old")
+                    try:
+                        if had:
+                            # keep old data as undo; os.rename has an exact target (it fails
+                            # instead of nesting the old loot inside a reappeared copy)
                             os.rename(dst_path, bak)
-                        else:
-                            shutil.move(dst_path, bak)
+                    except Exception:
+                        if aside:
+                            os.rename(bak + ".old", bak)
+                        raise
                     try:
                         # The archive was extracted with the process umask: make it
                         # private (secrets.conf 0600, the loot tree 0700) BEFORE it
@@ -7150,12 +7716,20 @@ class Backend:
                                     (shutil.rmtree(dst_path) if is_dir and not os.path.islink(dst_path)
                                      else os.remove(dst_path))
                                 os.rename(bak, dst_path)
+                                if aside:
+                                    os.rename(bak + ".old", bak)
                             except Exception as exc2:
                                 raise _Stranded("%s, and putting the old one back failed (%s): it "
                                                 "is safe in %s - rename it back to %s"
                                                 % (exc, exc2, bak, dst_path))
                         raise
+                    if aside:
+                        try:
+                            _drop(bak + ".old")
+                        except OSError:
+                            pass                     # the next restore deletes it
 
+                os.sync()                    # the extracted files are on the card before the swap
                 if os.path.isdir(new_loot):
                     _swap_in(new_loot, loot_dir, True)   # raises -> nothing restored
                     done.append("loot")
@@ -7170,6 +7744,7 @@ class Backend:
                             failed.append("%s FAILED (%s)" % (label, exc))
                         except Exception as exc:
                             failed.append("%s (%s)" % (label, exc))
+                os.sync()
                 restored = bool(done)
                 if not restored and not stranded:
                     raise ValueError("; ".join(failed) or "nothing was restored")

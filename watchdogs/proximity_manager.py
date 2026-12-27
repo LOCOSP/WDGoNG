@@ -24,10 +24,10 @@ import subprocess
 import sys
 import time
 
+from .proximity import snapfile
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 PEER_SCRIPT = os.path.join(_HERE, "proximity", "peer.py")
-SNAPSHOT_PATH = "/tmp/wdgprox_snap.json"
-LOG_PATH = "/tmp/wdgprox_peer.log"
 
 _CFG_DIR = os.path.expanduser("~/.watchdogs")
 SECRET_FILE = os.path.join(_CFG_DIR, "prox_secret")
@@ -48,12 +48,18 @@ POLL_MIN_S = 0.4         # re-read the snapshot at most this often
 
 
 class ProximityManager:
-    def __init__(self, snapshot=SNAPSHOT_PATH):
-        self.snapshot = snapshot
+    def __init__(self, snapshot=None):
+        run = os.path.dirname(snapshot) if snapshot else snapfile.runtime_dir()
+        self.snapshot = snapshot or os.path.join(run, "snap.json")
+        self.log_path = os.path.join(run, "peer.log")
         self.proc = None            # scanner (scan-only) process
         self._adv_proc = None       # BlueZ dbus advertiser process
-        self.enabled = False
-        self.paused = False
+        self.enabled = False            # proximity: be visible to other players and see them
+        self.devices = False            # device watch: recognise everything around (listens only)
+        self.paused = False             # the adapter is not ours now: nothing runs
+        self.quiet = False              # stopped by the player: listening only, no advertising
+        self.air_path = os.path.join(run, "devices.json")
+        self._air_mtime = 0.0
         self._snap = {}
         self._snap_mtime = 0.0
         self._last_poll = 0.0
@@ -120,11 +126,16 @@ class ProximityManager:
 
     # ── process control ──────────────────────────────────────────────────
     def _spawn(self):
+        """Bring the two child processes in line with what is wanted now."""
         if self.running():
+            if not self._want_adv():
+                self._end(self._adv_proc); self._adv_proc = None
             return
-        # running() is True only when BOTH procs live; if one died we must clear the
+        # running() is True only when every WANTED proc lives; if one died we must clear the
         # survivor before respawning, or we orphan it and leak processes fighting hci0.
         self._kill()
+        if self.paused or not (self.enabled or self.devices):
+            return
         self._last_spawn = time.time()
         # SCANNER: scan-only (continuous, reliable) -> sees peers + writes the snapshot.
         # We no longer advertise from the peer: btmgmt add-adv is unusable on this UART
@@ -135,6 +146,9 @@ class ProximityManager:
         # JSON / one line on a private stdin pipe instead.
         args = [sys.executable, PEER_SCRIPT, "--scan-only", "--config-stdin",
                 "--snapshot", self.snapshot]
+        if self.devices:
+            args += ["--devices", self.air_path]
+        self._scan_air = self.devices
         cfg = json.dumps({"secret": self._secret(), "know": self._known()})
         # Sanitize the env: the game runs under `sudo -E` so the child would inherit
         # XDG_RUNTIME_DIR=/run/user/1000 (the login user's) while running as root, which
@@ -145,6 +159,7 @@ class ProximityManager:
         for _k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY",
                    "DBUS_SESSION_BUS_ADDRESS"):
             env.pop(_k, None)
+        env["WDG_GAME_PID"] = str(os.getpid())   # the children end when this process is gone
         env["PYTHONUNBUFFERED"] = "1"            # so the peer log flushes (diagnosis)
         _path = env.get("PATH", "")
         if "/usr/bin" not in _path:
@@ -160,10 +175,11 @@ class ProximityManager:
                 args, stdin=subprocess.PIPE, stdout=_log, stderr=_log,
                 close_fds=True, env=env)
             self._feed(self.proc, cfg + "\n")
-            self._adv_proc = subprocess.Popen(
-                adv_args, stdin=subprocess.PIPE, stdout=_log, stderr=_log,
-                close_fds=True, env=env, cwd=_repo)
-            self._feed(self._adv_proc, self._secret() + "\n")
+            if self._want_adv():
+                self._adv_proc = subprocess.Popen(
+                    adv_args, stdin=subprocess.PIPE, stdout=_log, stderr=_log,
+                    close_fds=True, env=env, cwd=_repo)
+                self._feed(self._adv_proc, self._secret() + "\n")
         except Exception:
             # A partial start must not orphan the child that did start: end (and
             # reap) whatever is running before dropping the handles.
@@ -181,7 +197,7 @@ class ProximityManager:
                  | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
         if not getattr(self, "_log_reset", False):
             flags |= os.O_TRUNC
-        fd = os.open(LOG_PATH, flags, 0o600)
+        fd = os.open(self.log_path, flags, 0o600)
         try:
             os.fchmod(fd, 0o600)
         except OSError:
@@ -223,22 +239,31 @@ class ProximityManager:
         scan_ok = self.proc is not None and self.proc.poll() is None
         adv = getattr(self, "_adv_proc", None)
         adv_ok = adv is not None and adv.poll() is None
-        return scan_ok and adv_ok
+        return scan_ok and (adv_ok or not self._want_adv()) and self._scan_air == self.devices
+
+    def _want_adv(self):
+        return self.enabled and not self.quiet
+
+    _scan_air = False                   # the running scanner was started for the device watch
 
     # ── public API ───────────────────────────────────────────────────────
-    def start(self):
-        """Turn proximity on (and remember it)."""
+    def start(self, spawn=True):
+        """Turn proximity on (and remember it). spawn=False: the adapter is not free
+        now, so it stays paused until resume()."""
         self.enabled = True
-        self.paused = False
+        self.paused = not spawn
         self._remember(True)
-        self._spawn()
+        self._spawn() if spawn else self._kill()
 
     def stop(self):
         """Turn proximity off (and remember it)."""
         self.enabled = False
-        self.paused = False
         self._remember(False)
-        self._kill()
+        if self.devices and not self.paused:
+            self._spawn()                        # the device watch keeps listening
+        else:
+            self.paused = self.paused and self.devices
+            self._kill()
 
     def toggle(self):
         if self.enabled:
@@ -249,14 +274,42 @@ class ProximityManager:
 
     def pause(self):
         """Yield hci0 to a host-BT operation; stays 'enabled' so resume() knows."""
-        if self.enabled and not self.paused:
+        if (self.enabled or self.devices) and not self.paused:
             self.paused = True
             self._kill()
 
-    def resume(self):
-        if self.enabled and self.paused:
-            self.paused = False
+    def resume(self, quiet=False):
+        """The adapter is ours (again). quiet: listen for devices, but do not advertise."""
+        if not (self.enabled or self.devices):
+            return
+        if self.paused or quiet != self.quiet:
+            self.paused, self.quiet = False, quiet
             self._spawn()
+
+    def watch_devices(self, on, spawn=True):
+        """Device watch on/off, next to proximity. spawn=False: the adapter is busy."""
+        self.devices = on
+        if on and not spawn:
+            self.paused = True
+            self._kill()
+        elif not self.paused:
+            self._spawn()
+        if not on and not self.enabled:
+            self.paused = False
+            self._kill()
+
+    def heard(self):
+        """The devices of the last second, once; [] when there is nothing new."""
+        if not self.devices or self.paused:
+            return []
+        try:
+            mtime = os.stat(self.air_path, follow_symlinks=False).st_mtime
+            if mtime == self._air_mtime or abs(time.time() - mtime) > 10.0:   # old: another run
+                return []
+            data, self._air_mtime = snapfile.read_json(self.air_path)
+            return data["list"] if isinstance(data.get("list"), list) else []
+        except (OSError, ValueError, KeyError, AttributeError):
+            return []
 
     def shutdown(self):
         """Kill the child on app exit WITHOUT changing the on/off preference."""
@@ -266,17 +319,21 @@ class ProximityManager:
         """Call once per frame. Keeps the child alive when it should be, and
         refreshes the snapshot at a modest rate. Cheap; safe to call at 30 fps."""
         now = now or time.time()
-        if (self.enabled and not self.paused and not self.running()
+        if ((self.enabled or self.devices) and not self.paused and not self.running()
                 and now - self._last_spawn >= self._respawn_backoff):
-            self._spawn()                       # respawn a died child, throttled
+            # respawn a died child; ever more slowly when it keeps dying (no adapter)
+            self._respawn_backoff = min(300.0, self._respawn_backoff * 2)
+            self._spawn()
+        elif now - self._last_spawn > 60.0 and self.running():
+            self._respawn_backoff = 5.0
         if now - self._last_poll >= POLL_MIN_S:
             self._last_poll = now
             try:
-                st = os.stat(self.snapshot)
-                if st.st_mtime != self._snap_mtime:
-                    with open(self.snapshot) as f:
-                        self._snap = json.load(f)
-                    self._snap_mtime = st.st_mtime
+                if os.stat(self.snapshot, follow_symlinks=False).st_mtime != self._snap_mtime:
+                    snap, mtime = snapfile.read_json(self.snapshot)
+                    if isinstance(snap, dict):
+                        self._snap = snap
+                    self._snap_mtime = mtime
             except Exception:
                 pass
 
@@ -303,7 +360,7 @@ class ProximityManager:
     def status_text(self):
         if not self.enabled:
             return "PROX OFF"
-        if self.paused:
+        if self.paused or self.quiet:
             return "PROX HOLD"
         if not self.fresh():
             return "PROX ..."

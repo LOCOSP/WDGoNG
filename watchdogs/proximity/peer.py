@@ -49,6 +49,12 @@ import time
 
 # app/wdgwars next to tools/ -- the shared engine + wire format live there.
 sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(1, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# the game; when it is gone (crash, kill) so are we. It passes its PID, because it may
+# already be gone by the time this line runs.
+_PARENT = int(os.environ.get("WDG_GAME_PID") or os.getppid())
+
+import air_id          # noqa: E402  what a device is (pure functions)
 import prox            # noqa: E402  the shared engine -- do not duplicate its maths
 import prox_ble        # noqa: E402  PREFIX, fingerprint, build_payload, ECHO_MAX
 
@@ -123,7 +129,67 @@ def _make_scanner(on_adv, adapter):
         return BleakScanner(detection_callback=on_adv)
 
 
+class AirBatch:
+    """Everything heard in the last second, one row per device, for the game's device
+    watch (watchdogs/air_log.py). Phones repeat the same frame many times a second, so
+    each distinct frame is examined only once."""
+    CACHE = 1024
+    ROWS = 400
+
+    def __init__(self):
+        self.rows, self.known, self.seq = {}, {}, 0
+
+    def add(self, device, adv):
+        rssi = adv.rssi if adv.rssi is not None else -127
+        if not -126 <= rssi <= 20:                    # 127 = the controller does not know
+            return
+        props = {}
+        plat = getattr(adv, "platform_data", None) or ()
+        if len(plat) > 1 and isinstance(plat[1], dict):
+            props = plat[1]                           # BlueZ: Device1 properties
+        look = props.get("Appearance") or 0
+        name = adv.local_name or ""
+        key = (device.address, name, look,
+               tuple(sorted((k, bytes(v)) for k, v in adv.manufacturer_data.items())),
+               tuple(sorted((k, bytes(v)) for k, v in adv.service_data.items())),
+               tuple(adv.service_uuids))
+        found = self.known.get(key)
+        if found is None:
+            found = air_id.identify(name, adv.manufacturer_data, adv.service_data,
+                                    adv.service_uuids, look)
+            if len(self.known) >= self.CACHE:
+                self.known.clear()
+            self.known[key] = found
+        row = self.rows.get(device.address)
+        if row is None:
+            if len(self.rows) >= (self.ROWS if found.kind != "device" else self.ROWS - 100):
+                return
+            row = self.rows[device.address] = {"a": device.address, "sum": 0, "cnt": 0, "f": found, "n": ""}
+        row["sum"] += rssi
+        row["cnt"] += 1
+        row["n"] = name or row["n"]
+        row["x"] = int(props.get("AddressType") == "random")
+        if found.conf >= row["f"].conf:
+            row["f"] = found
+
+    def write(self, path):
+        rows, self.rows = self.rows, {}
+        self.seq += 1
+        out = []
+        for r in rows.values():
+            f = r["f"]
+            out.append({"a": r["a"], "r": round(r["sum"] / r["cnt"]), "x": r["x"], "n": r["n"][:32],
+                        "k": f.kind, "l": f.label, "c": f.conf, "s": f.state, "e": f.extra, "w": f.why})
+        _atomic_write_json(path, {"seq": self.seq, "list": out})
+
+
+def game_gone(args):
+    return args.config_stdin and os.getppid() != _PARENT
+
+
 async def run(args, known):
+    if game_gone(args):
+        return
     secret, adapter = args.secret, args.adapter
     do_scan = not args.advertise_only
     do_adv = not args.scan_only and bool(secret)
@@ -143,7 +209,14 @@ async def run(args, known):
     seen = []
     company = int.from_bytes(prox_ble._COMPANY, "little")
 
+    air = AirBatch() if args.devices and do_scan else None
+
     def on_adv(device, adv):
+        if air is not None:
+            try:
+                air.add(device, adv)
+            except Exception:                    # one odd device must not stop the scan
+                pass
         name = adv.local_name or ""
         if name.startswith(prox_ble.PREFIX):
             ident = name[len(prox_ble.PREFIX):].upper()
@@ -170,6 +243,15 @@ async def run(args, known):
     if do_scan and not alternate:
         await scanner.start()
         scanning = True
+
+    async def air_writer():
+        while True:
+            await asyncio.sleep(1.0)
+            try:
+                air.write(args.devices)
+            except Exception:
+                pass
+    writer = asyncio.ensure_future(air_writer()) if air is not None else None
 
     my_slot = None
     my_ident = ""
@@ -228,6 +310,9 @@ async def run(args, known):
                     my_slot = slot
                 await asyncio.sleep(args.window)
 
+            if game_gone(args):
+                print("[%s] game gone - releasing the radio" % clock())
+                break
             drain_and_report()
             if args.snapshot:
                 write_snapshot(args.snapshot, engine, epoch_ms(), my_ident, slot)
@@ -237,6 +322,8 @@ async def run(args, known):
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
+        if writer is not None:
+            writer.cancel()
         if scanner is not None and scanning:
             try:
                 await scanner.stop()
@@ -279,7 +366,7 @@ def _atomic_write_json(path, obj):
     d = os.path.dirname(os.path.abspath(path)) or "."
     fd, tmp = tempfile.mkstemp(prefix=".wdgprox-", suffix=".tmp", dir=d)
     try:
-        os.fchmod(fd, 0o644)
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as f:
             fd = -1
             json.dump(obj, f)
@@ -397,6 +484,7 @@ def parse_args():
                     help="both/single mode: report every N s")
     ap.add_argument("--seconds", type=int, default=0, help="stop after N s (0 = forever)")
     ap.add_argument("--snapshot", default="", help="write JSON view here each window (for a UI)")
+    ap.add_argument("--devices", default="", help="write all devices heard here every second")
     ap.add_argument("--scan-only", action="store_true")
     ap.add_argument("--advertise-only", action="store_true")
     ap.add_argument("--config-stdin", action="store_true", dest="config_stdin",

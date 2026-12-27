@@ -19,17 +19,20 @@ The game passes the secret on stdin (--secret-stdin), never in argv.
 """
 import argparse
 import asyncio
-import json
 import os
 import sys
 import time
+
+# the game; when it is gone (crash, kill) so are we. It passes its PID, because it may
+# already be gone by the time this line runs.
+_PARENT = int(os.environ.get("WDG_GAME_PID") or os.getppid())
 
 from dbus_fast import BusType, Variant
 from dbus_fast.aio import MessageBus
 from dbus_fast.service import ServiceInterface, dbus_property, method
 from dbus_fast.constants import PropertyAccess
 
-from . import prox, prox_ble
+from . import prox, prox_ble, snapfile
 
 _ADV_PATH = "/wdgwars/adv0"
 _COMPANY = int.from_bytes(prox_ble._COMPANY, "little")
@@ -43,10 +46,9 @@ def read_echoes(path, now=None):
         return ()
     now = time.time() if now is None else now
     try:
-        if now - os.stat(path).st_mtime > ECHO_STALE_S:
+        data, mtime = snapfile.read_json(path)
+        if now - mtime > ECHO_STALE_S:
             return ()
-        with open(path) as f:
-            data = json.load(f)
         out = []
         for h in (data.get("echo") or [])[:prox_ble.ECHO_MAX]:
             if isinstance(h, str) and len(h) == 4:
@@ -108,7 +110,10 @@ class _Advert(ServiceInterface):
         pass
 
 
-async def run(secret, seconds, adapter="hci0", log=print, devtype="U", echo_file=""):
+async def run(secret, seconds, adapter="hci0", log=print, devtype="U", echo_file="",
+              follow_parent=False):
+    if follow_parent and os.getppid() != _PARENT:
+        return
     bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
     obj_path = "/org/bluez/" + adapter
     introspect = await bus.introspect("org.bluez", obj_path)
@@ -121,6 +126,9 @@ async def run(secret, seconds, adapter="hci0", log=print, devtype="U", echo_file
     started = time.time()
     try:
         while True:
+            if follow_parent and os.getppid() != _PARENT:
+                log("game gone - releasing the radio")
+                break
             slot = prox.slot_of(int(time.time() * 1000))
             ident = prox.derive(secret, slot)
             echoes = tuple(e for e in read_echoes(echo_file)
@@ -186,7 +194,7 @@ def main():
         secret = (sys.stdin.readline() or "").strip()
         if not secret:
             ap.error("--secret-stdin: empty secret")
-    asyncio.run(run(secret, a.seconds, a.adapter, devtype=a.devtype,
+    asyncio.run(run(secret, a.seconds, a.adapter, follow_parent=a.secret_stdin, devtype=a.devtype,
                     echo_file=a.echo_file))
 
 

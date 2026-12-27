@@ -8,7 +8,7 @@ serial, GPS, network parsing and loot (imports the existing loot database).
 Falls back to a demo view when the backend / ESP32 is unavailable.
 
 Keys: TAB menu | <-/-> tab, UP/DOWN item (menu) | C cycle loot marker |
-      G FIELD mode | F fullscreen | ESC = quit prompt (Y/N)
+      G view: map / radar / clean | F fullscreen | ESC = quit prompt (Y/N)
 """
 import json
 import math
@@ -18,6 +18,7 @@ import stat
 import sys
 import time
 from pyray import *
+import raylib as _rl_raw     # the unwrapped functions, for calls made hundreds of times a frame
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 A = os.path.join(HERE, "assets")
@@ -143,6 +144,7 @@ if _ROOT not in sys.path:
 # pre-splash frame — its heavy managers import (serial/gps/network/loot + numpy)
 # is a big chunk of cold-start time, so we draw "INITIALIZING" first, then import.
 from watchdogs import channel_plan as chplan   # passive multi-card monitor channel plan (pure math, no radio)
+from watchdogs import air_id            # device watch: names of the device kinds
 from watchdogs import aprs as aprsmod   # APRS TNC2 frame builder/validator — compose PREVIEW only, never transmits
 import wdgo_extras   # EXTRAS platform — pure stdlib, no raylib (see docs/EXTRAS_spec.md)
 import wdgo_extras_hub   # EXTRAS hub client (signed index, checksum-verified installs)
@@ -150,7 +152,51 @@ import wdgo_extras_hub   # EXTRAS hub client (signed index, checksum-verified in
 W, H = 1280, 720
 
 
-def C(r, g, b, a=255): return Color(r, g, b, a)
+_COLORS = {}
+
+
+def C(r, g, b, a=255):
+    """A Color, reused: building one through the wrapper is slow and a frame needs
+    hundreds of the same ones. Never write to the returned struct."""
+    k = (r, g, b, a)
+    c = _COLORS.get(k)
+    if c is None:
+        if len(_COLORS) > 8192:
+            _COLORS.clear()
+        c = _COLORS[k] = Color(r, g, b, a)
+    return c
+
+
+# Frame pacing. The screen is redrawn only as often as what is on it needs; the keyboard
+# is still read 60 times a second, and any key brings the full rate back at once.
+PACE_INPUT_S = 2.0        # full rate this long after the last key
+PACE_MOTION, PACE_IDLE = 30, 20      # fps: something sweeps or scans | nothing but slow glows
+_PACE_KEYS = tuple(range(32, 97)) + tuple(range(256, 349))    # every GLFW key raylib reports
+
+
+def pace_input(is_down=_rl_raw.IsKeyDown, mouse_down=_rl_raw.IsMouseButtonDown):
+    return any(map(is_down, _PACE_KEYS)) or any(map(mouse_down, (0, 1, 2)))
+
+
+def pace_wait(st, fps, now=time.monotonic, sleep=time.sleep, poll=poll_input_events, live=pace_input):
+    """Called after a frame: hold the next one back so frames come at `fps`, unless a key
+    is in use. Returns as soon as a key goes down, so its press is handled right away.
+    `st` holds 'key' (last input) and 'frame' (when the previous frame began)."""
+    t = now()
+    if live():
+        st["key"] = t
+    if fps < 60 and t - st["key"] >= PACE_INPUT_S:
+        end = st["frame"] + 1.0 / fps
+        while t < end:
+            sleep(min(1.0 / 60, end - t))
+            poll()
+            t = now()
+            if live():
+                st["key"] = t
+                break
+    st["frame"] = now()
+
+
 VOID = C(5, 7, 10); BG0 = C(13, 20, 32); BG1 = C(5, 8, 13)
 SURF = C(16, 21, 30); EDGE = C(42, 53, 69)
 TEAL = C(34, 211, 219); MAGENTA = C(255, 46, 136); PURPLE = C(178, 59, 214)
@@ -319,6 +365,7 @@ TABS = [
         ("p", "PipBoy Watch",     "_watch_connect",         "_watch",       None),
         ("y", "Proximity",        "_prox_toggle",           "_prox_toggle", None),
         ("z", "Prox Radar",       "_prox_view",             "_prox_view",   None),
+        ("d", "Device Watch",     "_devices",               "_devices",     None),
         ("r", "Radio UV-K5",      "_uvk5",                  "_uvk5",        None),
     ]),
     ("SYSTEM", SUCCESS, [
@@ -393,6 +440,7 @@ MENU_DESC = {
     "Mute Sounds": "Mute game sounds.",
     "PipBoy Watch": "Connect the PipBoy watch (BLE NUS, PIN).",
     "Proximity": "Proximity radar for other WDGWars players (BLE adv).",
+    "Device Watch": "Trackers, drones, camera glasses and other Bluetooth devices around you. Listens by itself in the background.",
     "Prox Radar": "Open the proximity radar screen.",
     "Radio UV-K5": "Quansheng UV-K5 (WDGWARS) APRS receive - heard stations on the map. RX only (cable = no speaker/mic).",
     # SYSTEM
@@ -736,6 +784,10 @@ def main():
     set_texture_filter(target.texture, TEXTURE_FILTER_BILINEAR)
 
     tab, sel, field, menu_open, msel = 2, 0, False, False, -1
+    _pace_st = {"key": time.monotonic(), "frame": time.monotonic()}
+    map_view = 0                # [G] cycles: 0 = map, 1 = radar scope (map off), 2 = clean
+    if os.environ.get("WDGO_VIEW") in ("1", "2"):   # test hook: start in radar / clean view
+        map_view = int(os.environ["WDGO_VIEW"]); field = True
     if os.environ.get("WDGO_MENU"): menu_open = True
     if os.environ.get("WDGO_TAB"): tab = int(os.environ["WDGO_TAB"]) % len(TABS)
     scanning = bool(os.environ.get("WDGO_SCAN"))
@@ -1002,6 +1054,13 @@ def main():
     comp_sel = 0
     comp_scroll = 0
     watch_pin = ""            # PipBoy PIN entry buffer
+    air_tab = 0               # Device Watch: 0 nearby, 1 alerts, 2 log
+    air_addr = None           # the device whose card is open
+    air_hunt = False          # fox hunt for it
+    air_wipe = False          # Y/N: empty the log?
+    air_rows = []             # rows of the open tab
+    air_rows_t = 0.0          # when ALERTS / LOG were read from the disk
+    air_beep_t = 0.0
     hack_prog = 0.0           # SPACE-to-hack progress 0..1
     hacked = set()            # labels of pwned nodes
     if os.environ.get("WDGO_ET"):            # test hook: open a picker directly
@@ -1096,6 +1155,7 @@ def main():
         nonlocal mon_sel, mon_confirm, mon_msg, mon_prepick
         nonlocal flash_screen, flash_sel, mc_region_screen, mc_region_sel
         nonlocal comp_screen, comp_sel, comp_scroll, cluster_screen, pair_screen
+        nonlocal air_tab, air_addr, air_hunt, air_wipe, air_rows, air_rows_t
         nonlocal active_extra, _extras, sel
         nonlocal loot_screen, loot_detail, loot_preview, loot_log_sel, data_screen
         nonlocal mesh_screen, mesh_sel, mesh_pick, fleet_sel
@@ -1145,7 +1205,7 @@ def main():
             input_mode = "fleetkey"; input_item = item; fleet_import_msg = ("", True); return True
         # companion screens (Flipper / SubGHz / MITM / Watch / Update Game)
         _COMP = {"_flipper": "flipper", "_subghz": "subghz", "_mitm": "mitm",
-                 "_watch_connect": "watch", "_update_game": "gameupd"}
+                 "_watch_connect": "watch", "_update_game": "gameupd", "_devices": "devices"}
         if cmd in _COMP:
             comp_screen = _COMP[cmd]; comp_sel = 0; comp_scroll = 0
             if comp_screen == "flipper": bk._mgr("flipper"); bk.host_action("_flipper", None)
@@ -1153,6 +1213,7 @@ def main():
             elif comp_screen == "mitm": bk._mgr("mitm")
             elif comp_screen == "watch": bk.prox_pause(); bk._mgr("watch"); bk.watch_scan()
             elif comp_screen == "gameupd": bk.check_game_update()
+            elif comp_screen == "devices": air_tab = 0; air_addr = None; air_hunt = air_wipe = False; air_rows = []; air_rows_t = 0.0
             return True
         # EXTRAS: rescan the folder, or launch a third-party mini-app
         if cmd == "_extra_rescan":
@@ -1841,6 +1902,7 @@ def main():
         "_subghz":        lambda: bk.subghz_connected(),
         "_watch":         lambda: bk.watch_connected(),
         "_prox_toggle":   lambda: bk.prox_on(),
+        "_devices":       lambda: bk.air_on(),
         "_mute_toggle":   lambda: bk.is_muted(),
         "_gps_toggle":    lambda: bk.rail_live("gps"),
         "_lora_toggle":   lambda: bk.rail_live("lora"),
@@ -1871,8 +1933,14 @@ def main():
         key = {"2.4": "band24", "5": "band5"}.get(mode)
         return [ch["number"] for ch in c.get(key, []) if chplan.tunable(ch)] if key else []
 
-    while not window_should_close():
+    watch_open = False
+    while not (window_should_close() and bk.quit_ok()):
         t = get_time()
+        # the Watch screen uses the Bluetooth adapter: proximity waits while it is open,
+        # however it is left (Esc, or another screen opened over it from the menu)
+        if (comp_screen == "watch") != watch_open:
+            watch_open = not watch_open
+            (bk.prox_pause if watch_open else bk.prox_resume)()
         # a hub install/remove that finished after the hub screen closed -> rescan
         if comp_screen != "extra":
             try:
@@ -1914,7 +1982,8 @@ def main():
             _adsb_job.clear()
         if bk.consume_restart():          # OTA/restore finished -> relaunch to apply
             pending_restart = True
-        if pending_restart and not bk.flash_busy():   # defer the relaunch until any flash is done
+        # defer the relaunch until any flash is done and everything is saved
+        if pending_restart and not bk.flash_busy() and bk.restart_ok():
             bk.close(); close_window()
             os.execv(sys.executable, [sys.executable] + sys.argv)
         # a scan truly FINISHED (WiFi "Scan results printed" / BLE "Summary:") -> the
@@ -1958,7 +2027,11 @@ def main():
                 and not mc_region_screen and not comp_screen and not scan_modal
                 and not radio_screen and not mon_screen and not maps_screen  # modal: their own keys only
                 and not confirming):
-            if is_key_pressed(KEY_G): field = not field
+            if is_key_pressed(KEY_G):
+                map_view = (map_view + 1) % 3
+                field = map_view != 0                 # both map-off views share the FIELD look
+                bk.set_status(("view: MAP", "view: RADAR - [G] clean view",
+                               "view: CLEAN - [G] back to map")[map_view])
             if is_key_pressed(KEY_F): toggle_borderless_windowed()   # manual (dev/non-labwc)
             if is_key_pressed(KEY_H) and bk.sdr_on() and \
                ("keyhunt" in bk.sdr_mode().lower() or "grab433" in bk.sdr_mode().lower()):
@@ -2007,7 +2080,8 @@ def main():
                     and not uvk5_screen
                     and not maps_screen
                     and cluster_sel < 0 and not cluster_drill):
-                _ps = 12.0 / (9000.0 * max(0.0004, zoom))          # ~12 px/frame, in degrees (screen-constant)
+                # ~12 px per 1/60 s, in degrees (screen-constant), whatever the frame rate
+                _ps = 12.0 * min(3.0, get_frame_time() * 60.0) / (9000.0 * max(0.0004, zoom))
                 if is_key_down(KEY_UP):    map_pan[0] += _ps
                 if is_key_down(KEY_DOWN):  map_pan[0] -= _ps
                 if is_key_down(KEY_LEFT):  map_pan[1] -= _ps / max(0.2, _last_coslat)
@@ -2637,6 +2711,45 @@ def main():
                     if is_key_pressed(KEY_ENTER) and 0 <= comp_sel < len(res):
                         addr = res[comp_sel][0] if isinstance(res[comp_sel], (list, tuple)) else res[comp_sel].get("address", "")
                         bk.watch_connect(addr)
+            elif comp_screen == "devices":
+                _air = bk.air_log()
+                if menu_open:
+                    pass                       # the keys belong to the menu
+                elif air_wipe:
+                    if is_key_pressed(KEY_Y):
+                        air_wipe = False; air_rows = []; air_rows_t = 0.0
+                        bk.set_status("device log is empty" if _air and _air.forget() else "device log: write error")
+                    elif is_key_pressed(KEY_N): air_wipe = False
+                elif air_addr is not None:
+                    if _air: air_addr = _air.current(air_addr)   # it may have changed its address
+                    _d = _air.live.get(air_addr) if _air else None
+                    if is_key_pressed(KEY_H) and _d is not None: air_hunt = not air_hunt
+                    if is_key_pressed(KEY_R): bk.air_ring(_d)
+                    for _k, _w in ((KEY_W, "watch"), (KEY_I, "ignore")):
+                        if is_key_pressed(_k) and _air:
+                            _air.pick(air_addr, "" if _air.picks.get(air_addr) == _w else _w)
+                else:
+                    if is_key_pressed(KEY_RIGHT) or is_key_pressed(KEY_LEFT):
+                        air_tab = (air_tab + (1 if is_key_pressed(KEY_RIGHT) else -1)) % 3
+                        comp_sel = 0; air_rows = []; air_rows_t = 0.0
+                    if is_key_pressed(KEY_O): bk.air_toggle()
+                    if is_key_pressed(KEY_C) and air_tab == 2: air_wipe = True
+                    if air_tab == 0:
+                        # the cursor stays on its device while the order changes
+                        _was = air_rows[comp_sel].addr if air_rows and comp_sel < len(air_rows) else None
+                        air_rows = bk.air_devices()
+                        if _was and comp_sel:
+                            comp_sel = next((_i for _i, _d in enumerate(air_rows) if _d.addr == _was), comp_sel)
+                    elif _air and (not air_rows_t or t - air_rows_t > (5.0 if air_tab == 1 else 30.0)):
+                        air_rows_t = t
+                        air_rows = _air.events() if air_tab == 1 else _air.history()
+                    if is_key_pressed(KEY_DOWN): comp_sel += 1
+                    if is_key_pressed(KEY_UP): comp_sel -= 1
+                    comp_sel = max(0, min(comp_sel, len(air_rows) - 1))
+                    if is_key_pressed(KEY_ENTER) and air_rows:
+                        _r = air_rows[comp_sel]
+                        air_addr = _r.addr if air_tab == 0 else _r[1] if air_tab == 1 else _r[0]
+                        air_hunt = False
             elif comp_screen == "gameupd":
                 gl = bk.game_update_info()
                 if is_key_pressed(KEY_DOWN): comp_scroll += 1      # scroll changelog
@@ -2686,9 +2799,11 @@ def main():
                     scanning = False; running_keys.discard("bt_airtag")
                     bk.set_status("AirTag scan stopped")
                 scan_modal = None
+            elif comp_screen == "devices" and (air_wipe or air_addr is not None):
+                if air_wipe: air_wipe = False
+                elif air_hunt: air_hunt = False
+                else: air_addr = None
             elif comp_screen:
-                if comp_screen == "watch":   # host-BT done -> give hci0 back to proximity
-                    bk.prox_resume()
                 if comp_screen == "extra" and active_extra is not None:
                     _hub_changed = bool(getattr(active_extra, "changed", False))
                     try:
@@ -2774,11 +2889,17 @@ def main():
                 if is_key_pressed(KEY_N): confirm_quit = False
             else:
                 if is_key_pressed(KEY_Y):                    # turn modules off, then quit
-                    quit_mode = "off"; break
+                    quit_mode = "off"
+                    if bk.quit_ok(): break
+                    confirm_quit = False
                 if quit_modules and is_key_pressed(KEY_L):   # leave modules running, quit
-                    quit_mode = "leave"; break
+                    quit_mode = "leave"
+                    if bk.quit_ok(): break
+                    confirm_quit = False
                 if quit_can_restore and is_key_pressed(KEY_R):  # restore pre-launch, quit
-                    quit_mode = "restore"; break
+                    quit_mode = "restore"
+                    if bk.quit_ok(): break
+                    confirm_quit = False
                 if is_key_pressed(KEY_N): confirm_quit = False
         if confirm_restore:
             if is_key_pressed(KEY_Y): confirm_restore = False; bk.import_userdata()
@@ -3173,7 +3294,7 @@ def main():
         _wmp_m = _wmp_state["map"]
         if _wmp_m is not None and not field:
             try:
-                _wmp_m.draw(mcx, mcy, clon, clat, coslat, mscale, (mapx0, by0, W, by1), (W, H))
+                _wmp_m.draw_cached(target, mcx, mcy, clon, clat, coslat, mscale, (mapx0, by0, W, by1), (W, H))
             except Exception as _wmp_ex:              # a broken map never takes the game down
                 _wmp_state["err"] = "%s: %s" % (type(_wmp_ex).__name__, _wmp_ex)
                 _wmp_state["map"] = None
@@ -3250,7 +3371,7 @@ def main():
         if no_overlay and clusters and is_key_down(KEY_SPACE) and not is_key_pressed(KEY_ESCAPE):
             hack_tgt = cluster_sel if 0 <= cluster_sel < len(clusters) else nearest_cluster(0, 0, -1)
             if hack_tgt >= 0:
-                hack_prog = min(1.0, hack_prog + 1.0 / 42.0)
+                hack_prog = min(1.0, hack_prog + min(3.0, get_frame_time() * 60.0) / 42.0)   # 0.7 s
                 if hack_prog >= 1.0:
                     for p in clusters[hack_tgt]["points"]:
                         hacked.add(p.get("label", ""))
@@ -3297,7 +3418,10 @@ def main():
             for idx, cc in enumerate(clusters):
                 x, y = int(cc["x"]), int(cc["y"]); c = cc["color"]; cl_on = (idx == cluster_sel)
                 rr = cc["radius"] if cc["count"] > 1 else 5
-                if cc["count"] == 1:
+                if map_view == 1:                                # RADAR: small blips, balloons would bury the scope
+                    rr = 2 + min(3, cc["count"] // 8)
+                    draw_poly(Vector2(x, y), 8, rr, 0, C(c.r, c.g, c.b, 170))
+                elif cc["count"] == 1:
                     draw_circle(x, y, 3, c)
                 else:
                     r = cc["radius"]
@@ -3323,35 +3447,49 @@ def main():
         # aircraft a blip with a breadcrumb trail + heading/speed vector + tag.
         _adsb_live = bk.sdr_on() and "adsb" in bk.sdr_mode().lower()
         _acs = bk.aircraft()
-        if _adsb_live and not field and mapx0 < W:
+        # The RADAR view ([G]) shows the same scope with the map off, scanner or not.
+        if (map_view == 1 or (_adsb_live and not field)) and mapx0 < W:
             begin_scissor_mode(mapx0, by0, W - mapx0, by1 - by0)
             _rc = TEAL
+            _solo = map_view == 1                                # no map under it: draw it brighter
+            _scx, _scy = mcx, mcy                                # the receiver (you), also when the map is panned
+            if _has_pos:
+                _scx, _scy = geo2scr(_base_lat, _base_lon)
             _ppk = mscale / 111.32                               # screen px per km
-            _edge = max(W - mcx, mcx - mapx0, mcy - by0, by1 - mcy)
+            _edge = max(W - _scx, _scx - mapx0, _scy - by0, by1 - _scy)
             _mkm = _edge / max(0.001, _ppk)
-            _rkm = next((s for s in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000)
+            _rkm = next((s for s in (0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000)
                          if _mkm / s <= 5), 2000)
-            _nr = int(_mkm / _rkm) + 1
+            _nr = min(6, int(_mkm / _rkm) + 1)
             _maxr = _nr * _rkm * _ppk
             for _ang, _lab in ((0, "N"), (90, "E"), (180, "S"), (270, "W")):   # compass radials
                 _a = math.radians(_ang)
-                draw_line_ex(Vector2(mcx, mcy),
-                             Vector2(mcx + math.sin(_a) * _maxr, mcy - math.cos(_a) * _maxr),
-                             1, C(_rc.r, _rc.g, _rc.b, 22))
-                text(mono, _lab, int(mcx + math.sin(_a) * (_maxr - 18)) - 4,
-                     int(mcy - math.cos(_a) * (_maxr - 18)) - 7, 13, C(_rc.r, _rc.g, _rc.b, 120))
+                draw_line_ex(Vector2(_scx, _scy),
+                             Vector2(_scx + math.sin(_a) * _maxr, _scy - math.cos(_a) * _maxr),
+                             1, C(_rc.r, _rc.g, _rc.b, 55 if _solo else 22))
+                _lx = int(_scx + math.sin(_a) * (_maxr - 18)) - 4
+                _ly = int(_scy - math.cos(_a) * (_maxr - 18)) - 7
+                if _ang in (0, 180): _ly = max(by0 + 6, min(by1 - 20, _ly))   # keep the letter on the pane
+                else:                _lx = max(mapx0 + 8, min(W - 18, _lx))
+                text(mono, _lab, _lx, _ly, 13, C(_rc.r, _rc.g, _rc.b, 210 if _solo else 120))
             for _ri in range(1, _nr + 1):                        # range rings
                 _rpx = _ri * _rkm * _ppk
-                draw_circle_lines(int(mcx), int(mcy), _rpx, C(_rc.r, _rc.g, _rc.b, 38))
-                text(mono, "%dkm" % (_ri * _rkm), int(mcx) + 5, int(mcy - _rpx) - 7, 12,
-                     C(_rc.r, _rc.g, _rc.b, 110))
+                draw_poly_lines(Vector2(_scx, _scy), 96, _rpx, 0,   # draw_circle_lines looks angular this big
+                                C(_rc.r, _rc.g, _rc.b, 95 if _solo else 38))
+                _rd = _ri * _rkm
+                text(mono, "%gkm" % _rd if _rkm >= 1 else "%dm" % round(_rd * 1000), int(_scx) + 5, int(_scy - _rpx) - 7, 12,
+                     C(_rc.r, _rc.g, _rc.b, 190 if _solo else 110))
             _sw = (t * 55) % 360                                 # rotating sweep + fade trail
-            for _i in range(20):
+            if _solo:                                            # one smooth wedge
+                for _i in range(24):
+                    draw_circle_sector(Vector2(_scx, _scy), _maxr, _sw - 90 - (_i + 1) * 2, _sw - 90 - _i * 2,
+                                       2, C(_rc.r, _rc.g, _rc.b, int(70 * (1 - _i / 24))))
+            for _i in range(1 if _solo else 20):
                 _a = math.radians(_sw - _i * 2.2)
-                draw_line_ex(Vector2(mcx, mcy),
-                             Vector2(mcx + math.sin(_a) * _maxr, mcy - math.cos(_a) * _maxr),
-                             2, C(_rc.r, _rc.g, _rc.b, int(95 * (1 - _i / 20))))
-            draw_circle(int(mcx), int(mcy), 3, _rc)              # the receiver (you)
+                draw_line_ex(Vector2(_scx, _scy),
+                             Vector2(_scx + math.sin(_a) * _maxr, _scy - math.cos(_a) * _maxr),
+                             2, C(_rc.r, _rc.g, _rc.b, int((170 if _solo else 95) * (1 - _i / 20))))
+            draw_circle(int(_scx), int(_scy), 3, _rc)
             end_scissor_mode()
         # breadcrumb trails: remember where each aircraft has been
         _seen_ic = set()
@@ -3393,7 +3531,7 @@ def main():
         # radar header readout (top-left of the map pane). Sits BELOW the [TAB]/status
         # overlay rows and carries its own dark backing panel so the dark-on-map text
         # stays readable and never overlaps the header hint row.
-        if _adsb_live and not field and mapx0 < W:
+        if _adsb_live and map_view != 2 and mapx0 < W:
             _hx = mapx0 + 14; _ay = by0 + 60
             _astat = "%d on scope / %d tracked   BRG %03d" % (len(_acs), bk.aircraft_total(), int((t * 55) % 360))
             _aw = int(max(tw(mono, "ADS-B RADAR", 16),
@@ -3540,6 +3678,30 @@ def main():
                 draw_line_ex(Vector2(x, y), Vector2(x + 9, y), 2, gold)          # shaft
                 draw_line_ex(Vector2(x + 9, y), Vector2(x + 9, y + 4), 2, gold)  # tooth
                 draw_line_ex(Vector2(x + 6, y), Vector2(x + 6, y + 3), 2, gold)  # tooth
+
+        # DEVICE WATCH finds: a diamond where the device was heard best (a drone: where it
+        # says it is). Finds that would cover each other share one, named after the newest.
+        _spots = {}
+        for ap in bk.air_points():
+            if not _ll_ok(ap["lat"], ap["lon"]):
+                continue
+            sx, sy = geo2scr(ap["lat"], ap["lon"])
+            if _onmap(sx, sy):
+                _spots.setdefault((int(sx) // 16, int(sy) // 16), []).append((int(sx), int(sy), ap))
+        for _grp in _spots.values():
+            x, y, ap = _grp[-1]
+            _knd = air_id.KINDS.get(ap["kind"], "DEVICE")
+            rc = {"CAMERA": DANGER, "GLASSES": DANGER, "DRONE": MAGENTA, "HACK TOOL": MAGENTA}.get(_knd, WARN)
+            if ap["here"]:                                   # heard right now
+                pr = (t * 1.1) % 1.0
+                draw_circle_lines(x, y, int(9 + pr * 16), C(rc.r, rc.g, rc.b, int(170 * (1 - pr))))
+            draw_poly(Vector2(x, y), 4, 9, 0, C(6, 9, 14, 220))
+            draw_poly_lines_ex(Vector2(x, y), 4, 9, 0, 2, rc)
+            text(monoB, _knd[0], x - tw(monoB, _knd[0], 11) / 2, y - 6, 11, rc)
+            if zoom >= 1.65 or len(_grp) > 1:
+                _lb = ("%s: %s" % (_knd, ap["name"][:20]) if zoom >= 1.65 else "") + (
+                    " +%d" % (len(_grp) - 1) if len(_grp) > 1 else "")
+                text(mono, _lb.strip(), x + 13, y - 7, 13, rc)
 
         # Edge pointer to the NEAREST off-screen rabbit, so a far target stays
         # navigable (bk.rabbits() is nearest-first; the first off-map open one is
@@ -5533,8 +5695,145 @@ def main():
                     active_extra.open()
             text(mono, "[ESC] back to EXTRAS", 24, H - 30, 14, GHOST)
 
+        # DEVICE WATCH: Bluetooth devices around (NEARBY / ALERTS / LOG, a card, a fox hunt)
+        if comp_screen == "devices":
+            _air = bk.air_log(); _now = time.monotonic()
+            _AC = {"TRACKER": WARN, "DRONE": MAGENTA, "GLASSES": DANGER, "CAMERA": DANGER,
+                   "HACK TOOL": MAGENTA, "MODULE": WARN, "PLAYER": SUCCESS}
+            _own = {"separated": ("AWAY FROM ITS OWNER", DANGER), "left": ("just left its owner", WARN),
+                    "owner": ("with its owner", SUCCESS)}
+
+            def _where(_p):
+                if not _p or _p[0] is None: return "no GPS fix then"
+                return "%.5f, %.5f%s" % (_p[0], _p[1], "  (+-%d m)" % max(1, round(_p[2])) if _p[2] else "")
+
+            def _ago(_s):
+                _s = max(0, int(_s))
+                return ("%d s" % _s if _s < 90 else "%d min" % (_s // 60) if _s < 5400
+                        else "%d h" % (_s // 3600) if _s < 172800 else "%d days" % (_s // 86400))
+            draw_rectangle(0, 0, W, H, C(4, 7, 12, 255))
+            for gx in range(0, W, 64): draw_line(gx, 46, gx, H, C(53, 230, 255, 7))
+            draw_rectangle(0, 0, W, 46, C(9, 13, 20, 255)); draw_line(0, 46, W, 46, TEAL)
+            gtext(dispB, "DEVICE WATCH", 24, 8, 26, HI, 1)
+            _aw, _ac = bk.air_state(); _ac = {"ok": SUCCESS, "warn": WARN}.get(_ac, DIM)
+            text(monoB, _aw, W - 24 - tw(monoB, _aw, 18), 14, 18, _ac)
+            _d = _air.live.get(air_addr) if _air and air_addr is not None else None
+            _hint = "[ARROWS] tab / select   [ENTER] details   [O] on/off%s   [ESC] back" % (
+                "   [C] clear log" if air_tab == 2 else "")
+            if air_addr is not None and air_hunt:
+                _hint = "[H] stop the hunt   [ESC] back"
+                _v, _df, _word = _air.trend(air_addr) if _air else (None, 0.0, "SILENT")
+                _col = {"WARMER": WARN, "RIGHT HERE": SUCCESS, "COLDER": ICE, "SILENT": DIM}.get(_word, TXT)
+                _nm = clip_px(monoB, _d.title() if _d else air_addr, 22, W - 80)
+                text(monoB, _nm, W / 2 - tw(monoB, _nm, 22) / 2, 74, 22, HI)
+                text(dispB, _word, W / 2 - tw(dispB, _word, 64) / 2, 130, 64, _col)
+                _q = 0.0 if _v is None else max(0.0, min(1.0, (_v + 100) / 60.0))
+                draw_rectangle_lines_ex(Rectangle(120, 240, W - 240, 44), 2, DIM)
+                draw_rectangle(124, 244, int((W - 248) * _q), 36, _col)
+                _vt = "%d dBm" % round(_v) if _v is not None else "no signal"
+                text(monoB, _vt, W / 2 - tw(monoB, _vt, 30) / 2, 300, 30, HI)
+                _gx, _gy, _gw, _gh = 120, 360, W - 240, H - 360 - 130        # the last minute
+                draw_rectangle_lines_ex(Rectangle(_gx, _gy, _gw, _gh), 1, EDGE)
+                _pts = [(_gx + _gw * (1 - (_now - _ht) / 60.0),
+                         _gy + _gh * (1 - max(0.0, min(1.0, (_hr + 100) / 60.0))))
+                        for _ht, _hr in (_d.hist if _d else []) if _now - _ht < 60]
+                for _p, _p2 in zip(_pts, _pts[1:]):
+                    draw_line_ex(Vector2(*_p), Vector2(*_p2), 2, _col)
+                _m = "Walk slowly and turn around: your body blocks the signal. Strength is not distance."
+                text(mono, _m, W / 2 - tw(mono, _m, 16) / 2, H - 108, 16, TXT)
+                if _v is not None and not bk.is_muted() and sounds.get("pip") is not None and t >= air_beep_t:
+                    air_beep_t = t + 1.2 - _q
+                    try:
+                        set_sound_volume(sounds["pip"], 0.6); set_sound_pitch(sounds["pip"], 0.85 + _q * 0.9)
+                        play_sound(sounds["pip"])
+                    except Exception:
+                        pass
+            elif air_addr is not None:
+                _old = next((_r for _r in air_rows if air_tab == 2 and _r[0] == air_addr), None)
+                _pk = _air.picks.get(air_addr) if _air else None
+                if _d is not None:
+                    _kind = air_id.KINDS.get(_d.kind, "DEVICE")
+                    _info = [("Kind", _d.label or "unknown"), ("Name", _d.name or "-"),
+                             ("Sure", ("no idea", "a hint", "likely", "certain")[max(0, min(3, _d.conf))]),
+                             ("Because", ", ".join(_d.why) or "-")]
+                    if _d.state in _own: _info.append(("Owner", _own[_d.state][0]))
+                    if _d.extra:
+                        if _d.extra.get("id"): _info.append(("Drone id", str(_d.extra["id"])[:24]))
+                        if "lat" in _d.extra:
+                            _info.append(("Drone at", "%.5f, %.5f%s" % (_d.extra["lat"], _d.extra["lon"],
+                                          "  %d m" % _d.extra["alt"] if "alt" in _d.extra else "")))
+                    _info += [("Signal", "%d dBm  (best %d)" % (_d.rssi, _d.best)),
+                              ("Best heard at", _where(_d.pos)),
+                              ("Heard", _ago(_now - _d.seen) + " ago"),
+                              ("First seen", time.strftime("%Y-%m-%d %H:%M", time.localtime(_d.first))),
+                              ("Visits", str(_d.visits)),
+                              ("Address", _d.addr + ("  (changes by itself)" if _d.random else ""))]
+                    _tl = _d.title()
+                elif _old is not None:
+                    _kind = air_id.KINDS.get(_old[1], "DEVICE"); _tl = _old[3] or _old[2] or "unknown device"
+                    _info = [("Kind", _old[2] or "unknown"), ("Name", _old[3] or "-"),
+                             ("First seen", time.strftime("%Y-%m-%d %H:%M", time.localtime(_old[5]))),
+                             ("Last seen", time.strftime("%Y-%m-%d %H:%M", time.localtime(_old[6]))),
+                             ("Visits", str(_old[7])), ("Best signal", "%d dBm" % _old[8]),
+                             ("Best heard at", _where(_old[9:12])), ("Address", _old[0])]
+                else:
+                    _kind = "DEVICE"; _tl = "not in range"; _info = [("Address", air_addr)]
+                text(monoB, _kind, 40, 70, 18, _AC.get(_kind, TEAL))
+                text(dispB, clip_px(dispB, _tl, 32, W - 80), 40, 94, 32, HI)
+                for _i, (_k, _val) in enumerate(_info):
+                    _y = 148 + _i * 32
+                    text(mono, _k, 40, _y, 18, ICE)
+                    text(monoB, clip_px(monoB, _val, 18, W - 250), 210, _y, 18,
+                         _own[_d.state][1] if _k == "Owner" else TXT)
+                if _pk: text(monoB, {"watch": "YOU WATCH IT", "ignore": "IGNORED"}[_pk],
+                             W - 250, 72, 18, SUCCESS if _pk == "watch" else DIM)
+                if bk.air_ringing(air_addr): text(monoB, "RING: " + bk.air_ringing(air_addr), 40, H - 88, 20, WARN)
+                _hint = "%s%s[W] %s   [I] %s   [ESC] back" % (
+                    "[H] fox hunt   " if _d is not None else "", "[R] make it ring   " if bk.air_can_ring(_d) else "",
+                    "stop watching" if _pk == "watch" else "watch", "stop ignoring" if _pk == "ignore" else "ignore")
+            else:
+                _tx = 24
+                for _i, _nm in enumerate(("NEARBY %d" % len(bk.air_devices()), "ALERTS",
+                                          "LOG %d" % (_air.total if _air else 0))):
+                    text(monoB, _nm, _tx, 58, 20, HI if _i == air_tab else ICE)
+                    if _i == air_tab: draw_rectangle(_tx, 84, int(tw(monoB, _nm, 20)), 3, TEAL)
+                    _tx += int(tw(monoB, _nm, 20)) + 40
+                _rh = max(30, line_h(18, 6)); _vis = max(1, (H - 60 - 100) // _rh)
+                _top = max(0, min(comp_sel - _vis // 2, len(air_rows) - _vis))
+                if not air_rows:
+                    _m = (("Device watch is off. Press [O] to turn it on." if not bk.air_on() else "Listening...")
+                          if air_tab == 0 else "Nothing has needed your attention yet." if air_tab == 1 else "The log is empty.")
+                    text(monoB, _m, W / 2 - tw(monoB, _m, 20) / 2, H / 2 - 20, 20, TXT)
+                for _i, _r in enumerate(air_rows[_top:_top + _vis]):
+                    _y = 100 + _i * _rh; _on = _top + _i == comp_sel
+                    if _on:
+                        draw_rectangle(16, _y - 4, W - 32, _rh - 2, C(34, 211, 219, 40)); draw_rectangle(16, _y - 4, 3, _rh - 2, TEAL)
+                    if air_tab == 0:
+                        _kn, _t1, _t2 = _r.kind, _r.title(), _own[_r.state][0] if _r.state in _own and _r.kind in air_id.TRACKERS else (_r.label if _r.name else "")
+                        _t3 = "%d dBm" % _r.rssi
+                    elif air_tab == 1:
+                        _kn, _t1, _t2 = {"follow": "tracker", "watched": "device"}.get(_r[2], _r[2]), _r[3], _r[4]
+                        _t3 = _ago(time.time() - _r[0]) + " ago"
+                    else:
+                        _kn, _t1, _t2 = _r[1], _r[3] or _r[2] or "unknown device", (
+                            _r[2] if _r[3] else "%d times, changing address" % _r[12] if _r[12] > 1 else "")
+                        _t3 = _ago(time.time() - _r[6]) + " ago"
+                    _kn = air_id.KINDS.get(_kn, "DEVICE")
+                    text(monoB, _kn, 28, _y, 16, _AC.get(_kn, TEAL))
+                    text(monoB, clip_px(monoB, _t1, 18, W * 0.36), 150, _y, 18, HI if _on else TXT)
+                    text(mono, clip_px(mono, _t2, 16, W * 0.36), 160 + W * 0.37, _y + 1, 16,
+                         DANGER if _t2 == _own["separated"][0] else TXT)
+                    text(monoB, _t3, W - 28 - tw(monoB, _t3, 16), _y + 1, 16, ICE)
+            if air_wipe:
+                _m = "Empty the device log and the alerts?   [Y] yes   [N] no"
+                draw_rectangle(0, H // 2 - 40, W, 80, C(20, 8, 10, 245))
+                text(monoB, _m, W / 2 - tw(monoB, _m, 20) / 2, H / 2 - 12, 20, WARN)
+            if _air and _air.error and air_addr is None:
+                text(monoB, clip_px(monoB, "LOG NOT SAVED: " + _air.error, 16, W - 48), 24, H - 64, 16, WARN)
+            text(monoB, _hint, 24, H - 38, 19, HI)
+
         # COMPANION screens (Flipper / SubGHz / MITM / Watch / Update Game)
-        if comp_screen and comp_screen != "extra":
+        if comp_screen and comp_screen not in ("extra", "devices"):
             CT = {"flipper": ("FLIPPER ZERO", WARN), "subghz": ("MONSTER RF  //  SUB-GHZ", C(120, 220, 120)),
                   "mitm": ("MITM  //  ARP SPOOF", DANGER), "watch": ("PIPBOY WATCH", TEAL),
                   "gameupd": ("UPDATE GAME  //  OTA", MAGENTA)}
@@ -7591,6 +7890,16 @@ def main():
             elif "grab433" in _hm:
                 _draw_grab_panel(True)
         frame_end(_scaled)
+        if (active_extra is not None or hack_prog > 0 or shot
+                or typing or menu_open or comp_screen or uvk5_screen     # keys typed fast
+                or (_wmp_m is not None and not field and (_wmp_m.pending or _wmp_m.ready))):
+            _pace_fps = 60                           # an extra draws its own scene; map blocks load per frame
+        elif (scanning or map_view == 1 or (_adsb_live and not field)
+                or cluster_screen or prox_screen or hunt_full):
+            _pace_fps = PACE_MOTION
+        else:
+            _pace_fps = PACE_IDLE
+        pace_wait(_pace_st, _pace_fps)
 
         frame += 1
         if shot and frame > 110:

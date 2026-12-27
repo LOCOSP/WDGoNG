@@ -116,7 +116,18 @@ class LootManager:
         # every observation. A repeat that is not stronger is an O(1) dict lookup,
         # a new BSSID is an O(1) append, only a stronger sighting rewrites. Seeded
         # once per session (the session dir is fixed for this manager's lifetime).
-        self._wd_lock = threading.Lock()
+        self._wd_lock = threading.RLock()            # flush_wardrive() also runs inside an upsert
+        self._db_dirty = False                       # the last loot_db.json write failed: try again
+        self.recovered = 0                           # how often a refused write succeeded later
+        self.disk_error = ""                         # last failed write, "" once writing works again
+        self._wd_owed: set = set()                   # networks the disk refused: in memory only
+        self._wd_wait: dict = {}                     # sightings waiting for an unreadable file
+        self.wd_dropped = 0                          # refused beyond WD_KEEP_MAX: really lost
+        self._wd_head = False                        # the file on disk is complete: rows may be appended
+        self._wd_refused = False                     # the last full rewrite failed
+        self._wd_merge = False                       # waiting rows are being merged: no writes yet
+        self._wd_dirty = False                       # rows in memory are newer than the file
+        self._wd_flushed = float("-inf")             # time.monotonic() of the last full rewrite
         self._wd_lines: Optional[List[str]] = None   # full file cache, lazy
         self._wd_index: dict = {}                     # (mac, type) -> (line_idx, rssi)
         self._wd_nopos: set = set()                   # (mac, type) whose row has no GPS position yet
@@ -156,6 +167,9 @@ class LootManager:
         self._db_path = self._base / "loot_db.json"
         self._db: dict = {}
         self._session_key = ts
+        # First of all: a database that exists but cannot be read now raises OSError here
+        # (the caller tries again later), so it is never replaced by an empty one.
+        self._db = self._load_or_build_db()
 
         try:
             self._session.mkdir(parents=True, exist_ok=True)
@@ -178,9 +192,6 @@ class LootManager:
             log.info("Loot session: %s", self._session)
         except OSError as exc:
             log.error("Cannot create loot directory: %s", exc)
-
-        # Load or build aggregate loot database
-        self._db = self._load_or_build_db()
 
         # Periodic background sync — protects against power loss between
         # event-driven fsyncs. Every BACKUP_INTERVAL seconds it fsyncs the
@@ -247,11 +258,18 @@ class LootManager:
     # ------------------------------------------------------------------
 
     def _load_or_build_db(self) -> dict:
-        """Load loot_db.json, or rebuild from session dirs if missing/corrupt."""
-        if self._db_path.is_file():
+        """Load loot_db.json, or rebuild from session dirs if missing/corrupt. What only
+        this file knows (XP, badges, contacts) survives a rebuild. Raises OSError when it
+        exists but cannot be read."""
+        keep: dict = {}
+        try:
+            with open(self._db_path, "rb") as fh:
+                raw = fh.read()
+        except FileNotFoundError:
+            raw = None
+        if raw is not None:
             try:
-                with open(self._db_path, "r", encoding="utf-8") as fh:
-                    data = json.load(fh)
+                data = json.loads(raw.decode("utf-8"))
                 # Require the current schema version — a bump forces a one-time
                 # rebuild so new per-session counters (e.g. emergency) populate.
                 if (isinstance(data, dict) and data.get("version") == 2
@@ -260,9 +278,15 @@ class LootManager:
                     if not data.get("adsb_unique"):
                         self._fix_adsb_counts(data)
                     return data
-            except (json.JSONDecodeError, OSError) as exc:
+                if isinstance(data, dict):       # older, or written before the first session
+                    keep = {k: v for k, v in data.items()
+                            if k not in ("version", "sessions", "totals", "adsb_unique")}
+            except ValueError as exc:            # not JSON / not UTF-8
                 log.warning("Loot DB corrupted (%s), rebuilding", exc)
-        return self._rebuild_db()
+                with open(self._db_path.with_name("loot_db.json.bad"), "wb") as fh:
+                    fh.write(raw)                # it may still hold the XP: keep it
+                    _fsync_file(fh, strict=True)
+        return self._rebuild_db(keep)
 
     def _fix_adsb_counts(self, db: dict) -> None:
         """One-time fix: older DBs stored ADS-B as rows of the track log, not aircraft.
@@ -283,13 +307,13 @@ class LootManager:
         self._save_db(db)
         log.info("Loot DB: ADS-B counts converted to distinct aircraft")
 
-    def _rebuild_db(self) -> dict:
+    def _rebuild_db(self, keep: dict) -> dict:
         """Scan all loot session directories and build the DB from scratch.
 
         Also generates .22000 files retroactively for any .hccapx that
         doesn't already have a corresponding .22000 file.
         """
-        db: dict = {"version": 2, "sessions": {}, "totals": {}, "adsb_unique": True}
+        db: dict = {**keep, "version": 2, "sessions": {}, "totals": {}, "adsb_unique": True}
         if not self._base.is_dir():
             return db
         for entry in sorted(self._base.iterdir()):
@@ -435,10 +459,12 @@ class LootManager:
         wd_file = session_path / "wardriving.csv"
         if wd_file.is_file():
             try:
-                lines = sum(1 for _ in open(wd_file, encoding="utf-8"))
+                with open(wd_file, "rb") as fh:
+                    lines = sum(1 for _ in fh)
                 counts["wardriving"] = max(0, lines - 2)  # minus pre-header + header
-            except OSError:
-                pass
+            except OSError:                               # unreadable now: the last known count
+                counts["wardriving"] = (self._db.get("sessions", {}).get(session_path.name)
+                                        or {}).get("wardriving", 0)
         # ADS-B: count distinct aircraft (ICAO), not track rows - the SDR log
         # appends one row per position update, so rows far outnumber aircraft.
         adsb_file = session_path / "adsb_aircraft.csv"
@@ -486,6 +512,7 @@ class LootManager:
         concurrent writers never clobber a shared ``.tmp``."""
         with self._db_lock:
             tmpname = None
+            owed, self._db_dirty = self._db_dirty, True
             try:
                 fd, tmpname = tempfile.mkstemp(
                     dir=str(self._db_path.parent), prefix=".loot_db.", suffix=".tmp")
@@ -494,8 +521,13 @@ class LootManager:
                     _fsync_file(fh, strict=True)
                 os.replace(tmpname, self._db_path)
                 tmpname = None
+                self._db_dirty = False
+                self.recovered += owed
+                if not self._wd_dirty and not self._wd_wait:
+                    self.disk_error = ""
             except OSError as exc:
                 log.error("Cannot save loot DB: %s", exc)
+                self.disk_error = str(exc)
             finally:
                 if tmpname is not None:
                     try:
@@ -507,10 +539,26 @@ class LootManager:
         """Rescan current session and update aggregate DB."""
         if not self._session_active:
             return
+        self.flush_wardrive()
         with self._db_lock:
-            self._db["sessions"][self._session_key] = self._scan_session_dir(self._session)
+            counts = self._scan_session_dir(self._session)
+            if self._db["sessions"].get(self._session_key) == counts and not self._db_dirty:
+                return                       # nothing new and nothing owed: no rewrite, no fsync
+            self._db["sessions"][self._session_key] = counts
             self._recalc_totals(self._db)
             self._save_db(self._db)
+
+    def persist(self) -> bool:
+        """Everything still held in memory goes to the disk now. False: it did not
+        fit (the data stays in memory and is tried again), see disk_error."""
+        if not self._session_active:
+            return True
+        self.update_session_loot()
+        return self.saved()
+
+    def saved(self) -> bool:
+        """Nothing is waiting in memory for the disk."""
+        return not (self._session_active and (self._wd_dirty or self._wd_wait or self._db_dirty))
 
     @property
     def loot_totals(self) -> dict:
@@ -1148,38 +1196,155 @@ class LootManager:
         Raises OSError if the file EXISTS but cannot be read — the caller must then
         leave the cache uninitialised and retry later, never treat the session as
         empty (that would overwrite an unreadable-but-present route with just a
-        header + the new row). A genuinely absent file is the normal empty case."""
+        header + the new row). A genuinely absent file is the normal empty case.
+
+        A record cut off by a power loss would swallow the rows written after it (an open
+        quote) or stop the reading (half a letter), so it is moved to
+        wardriving.csv.damaged and the file is written anew without it."""
         lines: List[str] = []
+        damaged: List[bytes] = []
+        self._wd_head = True
         index: dict = {}
         nopos: set = set()
-        if path.is_file():
-            with open(path, "r", encoding="utf-8", newline="") as fh:
-                for i, line in enumerate(fh):
-                    lines.append(line)
-                    if wigle.is_pre_header(line) or wigle.is_header(line):
-                        continue
-                    try:
-                        parts = next(csv.reader([line]))
-                    except Exception:
-                        continue
-                    if not parts:
-                        continue
-                    key = self._wd_key(parts[0], parts)
-                    try:
-                        index[key] = (i, int(parts[rssi_idx]))
-                    except (ValueError, IndexError):
-                        index[key] = (i, -100)
-                    if not self._row_has_pos(parts):
-                        nopos.add(key)
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read().split(b"\n")
+        except FileNotFoundError:
+            raw = [b""]
+        tail = raw.pop()                             # b"" when the last line is whole
+        rows = [r + b"\n" for r in raw]
+        if tail:
+            self._wd_head = False
+            if self._whole_record(tail):
+                rows.append(tail + b"\n")
+            else:
+                damaged.append(tail)
+        at = 0
+        while at < len(rows):
+            rec = rows[at]; at += 1
+            if rec.count(b'"') % 2:          # an open quote: a name with a line break?
+                both = rec + (rows[at] if at < len(rows) else b"")
+                if at < len(rows) and self._whole_record(both):
+                    rec = both; at += 1
+                elif not self._whole_record(rec):
+                    damaged.append(rec)
+                    continue
+            try:
+                line = rec.decode("utf-8")
+            except UnicodeDecodeError:
+                damaged.append(rec)          # the original bytes stay there
+                line = rec.decode("utf-8", errors="replace")
+            i = len(lines)
+            lines.append(line)
+            if wigle.is_pre_header(line) or wigle.is_header(line):
+                continue
+            try:
+                parts = next(csv.reader([line]))
+            except Exception:
+                continue
+            if not parts:
+                continue
+            key = self._wd_key(parts[0], parts)
+            try:
+                index[key] = (i, int(parts[rssi_idx]))
+            except (ValueError, IndexError):
+                index[key] = (i, -100)
+            if not self._row_has_pos(parts):
+                nopos.add(key)
+        if damaged:
+            with open(path.with_name(path.name + ".damaged"), "ab") as fh:
+                fh.write(b"".join(d.rstrip(b"\n") + b"\n" for d in damaged))
+                _fsync_file(fh, strict=True)
+            log.warning("wardriving.csv: %d damaged records set aside", len(damaged))
+            self._wd_head = False
+        if not any(wigle.is_header(ln) for ln in lines[:2]) and not index:
+            lines = []                               # cut off inside the headers: start anew
+            self._wd_head = False
+        self._wd_dirty = bool(lines) and not self._wd_head       # to be written anew
         self._wd_lines = lines
         self._wd_index = index
         self._wd_nopos = nopos
+
+    @staticmethod
+    def _whole_record(rec: bytes) -> bool:
+        """A complete CSV record (or header line): nothing was cut off its end."""
+        try:
+            parts = next(csv.reader(io.StringIO(rec.decode("utf-8"), newline=""), strict=True))
+        except (ValueError, csv.Error, StopIteration):
+            return False
+        return (len(parts) in (len(wigle.HEADER_COLS), 11)
+                and parts[-1].strip().upper() in ("WIFI", "BLE", "BT", "TYPE"))
 
     @staticmethod
     def _wd_key(mac: str, parts) -> tuple:
         """One wardrive row per (MAC, Type): a BLE device and a Wi-Fi AP that share
         a MAC never replace each other. Type is the last column in every format."""
         return (str(mac).strip().upper(), str(parts[-1]).strip().upper() if parts else "")
+
+    WD_KEEP_MAX = 20000      # new networks kept for a retry while the disk refuses them
+    WD_REWRITE_S = 10.0      # better sightings of known networks reach the disk within this
+
+    def flush_wardrive(self) -> bool:
+        """Write better sightings still held in memory to wardriving.csv. New networks
+        never wait here, they are appended at once - unless that append failed. After a
+        disk error rows stay in memory and the next call tries again. Returns False
+        only on a disk error."""
+        with self._wd_lock:
+            if self._wd_wait:                        # the file could not be read: try again
+                if not self._wd_ready():
+                    return False
+            if not self._wd_dirty or not self._wd_lines:
+                if not self._db_dirty:
+                    self.disk_error = ""
+                return True
+            self._wd_flushed = time.monotonic()
+            try:
+                self._atomic_write_lines(self._session / "wardriving.csv", self._wd_lines)
+            except OSError as exc:
+                log.error("Cannot update wardriving CSV: %s", exc)
+                self.disk_error = str(exc)
+                self._wd_refused = True
+                return False
+            self.recovered += bool(self._wd_refused or self._wd_owed)
+            self._wd_dirty = self._wd_refused = False
+            self._wd_head = True
+            self._wd_owed.clear()
+            if not self._db_dirty:
+                self.disk_error = ""
+            return True
+
+    def _wd_ready(self) -> bool:
+        """The session file is loaded into memory (once), and sightings that waited
+        for it are merged in. False: it exists but cannot be read now. The caller
+        holds _wd_lock."""
+        if self._wd_lines is None:
+            try:
+                self._wd_load_index(self._session / "wardriving.csv", wigle.IDX["RSSI"])
+            except OSError as exc:
+                # Keep the cache uninitialised and retry later rather than
+                # overwrite the route (#4).
+                log.error("wardriving.csv unreadable, keeping route pending: %s", exc)
+                self.disk_error = str(exc)
+                return False
+        waiting, self._wd_wait = self._wd_wait, {}
+        if waiting:                                      # all in memory first, then one write
+            self._wd_merge = True
+            try:
+                for args in waiting.values():
+                    self._wardrive_upsert(*args)
+            finally:
+                self._wd_merge = False
+            self.flush_wardrive()
+        return True
+
+    def wardrive_state(self, mac: str, parts) -> str:
+        """Where the network of this CSV row is: 'saved' on the disk, 'waiting' in
+        memory for a disk that refuses it, or '' (unknown)."""
+        key = self._wd_key(mac, parts)
+        with self._wd_lock:
+            if key in self._wd_owed or (key, True) in self._wd_wait or (key, False) in self._wd_wait:
+                return "waiting"
+            return "saved" if key in self._wd_index else ""
 
     def _wardrive_upsert(self, key_mac: str, new_row: str, rssi_val: int) -> bool:
         """Dedup wardriving.csv by MAC (column 0): one row per BSSID, the strongest
@@ -1190,10 +1355,13 @@ class LootManager:
         APs), a new BSSID is an O(1) append, and only a genuinely stronger sighting
         rewrites the file. The file is seeded once per session. Header-aware + comma-safe,
         and fsync'd on every disk write (research data must survive a hard power loss).
-        Returns True if a row was written."""
+        A new row the disk refused is kept in memory for the next flush. Returns True if
+        the network is on the disk and this sighting improved it; after False,
+        _wd_last_fail tells a disk error from a sighting that brought nothing new."""
         path = self._session / "wardriving.csv"
-        rssi_idx = wigle.IDX["RSSI"]
         self._wd_last_fail = False              # set when this call could NOT write (disk)
+        if "\r" in new_row or "\n" in new_row[:-1]:      # one record = one line
+            new_row = new_row.rstrip("\r\n").replace("\r", " ").replace("\n", " ") + "\n"
         try:
             new_parts = next(csv.reader([new_row]))
             has_pos = self._row_has_pos(new_parts)
@@ -1201,19 +1369,29 @@ class LootManager:
             new_parts, has_pos = [], False
         key = self._wd_key(key_mac, new_parts)
         with self._wd_lock:
-            if self._wd_lines is None:
-                try:
-                    self._wd_load_index(path, rssi_idx)
-                except OSError as exc:
-                    # Existing file unreadable: keep the cache uninitialised and
-                    # retry next sighting rather than overwrite the route (#4).
-                    log.error("wardriving.csv unreadable, keeping route pending: %s", exc)
-                    self._wd_last_fail = True
-                    return False
+            if (self._wd_lines is None or self._wd_wait) and not self._wd_ready():
+                self._wd_last_fail = True
+                held = self._wd_wait.get((key, has_pos))
+                if held is None and len(self._wd_wait) >= self.WD_KEEP_MAX:
+                    self.wd_dropped += 1
+                elif held is None:
+                    self._wd_wait[(key, has_pos)] = (key_mac, new_row, rssi_val)
+                elif rssi_val > held[2]:         # stronger: but the first time and name stay
+                    new_row = self._carry_first_seen(held[1], self._carry_ssid(held[1], new_row))
+                    self._wd_wait[(key, has_pos)] = (key_mac, new_row, rssi_val)
+                else:
+                    named = self._fill_ssid(held[1], new_row)
+                    if named is not None:
+                        self._wd_wait[(key, has_pos)] = (key_mac, named, held[2])
+                return False
+            self._wd_last_fail = key in self._wd_owed
             prev = self._wd_index.get(key)
             if prev is not None:
                 old_idx, old_rssi = prev
                 old_nopos = key in self._wd_nopos
+                named = self._fill_ssid(self._wd_lines[old_idx], new_row)
+                # a first position or a first name is not left waiting in memory
+                urgent = (has_pos and old_nopos) or named is not None
                 # A row saved without a GPS fix (indoors, cold GPS) takes the first
                 # sighting that has a position, whatever its RSSI; a positioned row is
                 # never traded for one without a position.
@@ -1222,7 +1400,6 @@ class LootManager:
                     if keep_old:
                         # the stored sighting stays - but a NAME learned now (e.g. a
                         # probe response for a hidden beacon) fills its empty SSID
-                        named = self._fill_ssid(self._wd_lines[old_idx], new_row)
                         if named is None:
                             return False  # existing observation is stronger or equal
                         new_row, rssi_val = named, old_rssi
@@ -1232,30 +1409,40 @@ class LootManager:
                 # replaces the row — the first detection time must not jump forward
                 # to "now" just because the signal got stronger later (#25).
                 new_row = self._carry_first_seen(self._wd_lines[old_idx], new_row)
-                new_lines = list(self._wd_lines)
-                new_lines[old_idx] = new_row
-                try:
-                    self._atomic_write_lines(path, new_lines)
-                except OSError as exc:
-                    log.error("Cannot update wardriving CSV: %s", exc)
-                    self._wd_last_fail = True
-                    return False      # disk unchanged -> index unchanged
-                self._wd_lines = new_lines
+                # A better sighting of a network that is already on disk: keep it in
+                # memory and rewrite the file at most every WD_REWRITE_S (and before
+                # anything reads it), not once per sighting.
+                self._wd_lines[old_idx] = new_row
                 self._wd_index[key] = (old_idx, rssi_val)
                 if has_pos:
                     self._wd_nopos.discard(key)
-                return True
-            # new BSSID — O(1) append, no full rewrite
-            fresh = not self._wd_lines
+                self._wd_dirty = True
+                if not self._wd_merge and (
+                        (urgent and not self._wd_refused)
+                        or time.monotonic() - self._wd_flushed >= self.WD_REWRITE_S):
+                    self.flush_wardrive()
+                self._wd_last_fail = key in self._wd_owed
+                return not self._wd_last_fail
+            # new BSSID — O(1) append, no full rewrite. Until the file with its headers
+            # is really on the disk, the whole of it is written instead.
+            head = self._wd_lines or [self._WIGLE_PRE_HEADER, self._WIGLE_HEADER]
             try:
-                if fresh:
-                    self._atomic_write_lines(
-                        path, [self._WIGLE_PRE_HEADER, self._WIGLE_HEADER, new_row])
+                if self._wd_merge:
+                    self._wd_owed.add(key)
+                    self._wd_dirty = True
+                elif not self._wd_head:
+                    self._atomic_write_lines(path, head + [new_row])
+                    self.recovered += bool(self._wd_refused or self._wd_owed)
+                    self._wd_head = True
+                    self._wd_dirty = self._wd_refused = False
+                    self._wd_owed.clear()
                 else:
                     try:
                         size_before = path.stat().st_size
                     except OSError:
                         size_before = None
+                        self._wd_head = False
+                        raise
                     try:
                         with open(path, "a", newline="", encoding="utf-8") as fh:
                             fh.write(new_row)
@@ -1265,19 +1452,23 @@ class LootManager:
                             try:
                                 os.truncate(path, size_before)
                             except OSError:
-                                pass
+                                self._wd_head = False   # a torn tail: rewrite, never append to it
                         raise
             except OSError as exc:
                 log.error("Cannot save wardriving row: %s", exc)
                 self._wd_last_fail = True
-                return False          # not on disk -> not in the index either
-            if fresh:
-                self._wd_lines = [self._WIGLE_PRE_HEADER, self._WIGLE_HEADER]
+                self.disk_error = str(exc)
+                if len(self._wd_owed) >= self.WD_KEEP_MAX:
+                    self.wd_dropped += 1
+                    return False
+                self._wd_owed.add(key)
+                self._wd_dirty = True             # the next flush writes the whole file
+            self._wd_lines = head
             self._wd_index[key] = (len(self._wd_lines), rssi_val)
             self._wd_lines.append(new_row)
             if not has_pos:
                 self._wd_nopos.add(key)
-            return True
+            return not self._wd_last_fail         # refused: the caller must not count it yet
 
     def save_wardriving_network(self, network: Network) -> bool:
         """Append a geo-tagged network to wardriving.csv (WiGLE 1.6, dedup by BSSID).
@@ -1344,7 +1535,8 @@ class LootManager:
         time are those of the moment the frame was HEARD (picked by the caller from
         the GPS history), not of now. `pos` = (lat, lon, alt, accuracy) or None for
         no fix - then the row has no position, exactly like any no-fix sighting.
-        Returns 'written', 'same' (the stored sighting stays) or 'failed'."""
+        Returns 'written', 'same' (the stored sighting stays) or 'failed' (not on the
+        disk; kept in memory for a retry unless the row itself is bad)."""
         if not self._session_active:
             return "failed"
         try:
@@ -1696,10 +1888,12 @@ class LootManager:
     # Cleanup
     # ------------------------------------------------------------------
 
-    def close(self) -> None:
-        """Close file handles, write session summary, and update loot DB."""
+    def close(self) -> bool:
+        """Close file handles, write session summary, and update loot DB.
+        False: the disk refused something that was still in memory."""
         # Stop background sync thread before closing the handle it touches
         self._backup_stop = True
+        self.flush_wardrive()
         self.flush_all()
 
         if self._serial_fh:
@@ -1732,3 +1926,6 @@ class LootManager:
                 os.sync()
             except AttributeError:
                 pass
+        done = self.saved()
+        self._session_active = False         # a late call must not write into restored data
+        return done

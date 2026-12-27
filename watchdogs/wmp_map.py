@@ -562,6 +562,8 @@ class WmpMap:
         self.font_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                       "wdgong_ui", "assets", "JetBrainsMono-Bold.ttf")   # the game's own font
         self.font = None; self._lab = []; self._lab_t = 0.0; self._lab_z = None; self._tw = {}
+        self._still = None; self._still_wh = None        # cached picture of a map that stands still
+        self._still_key = None; self._still_ok = False; self._still_off = False
         try:
             import shapely
             self.shapely = shapely
@@ -738,6 +740,52 @@ class WmpMap:
         return (tot, lst) if with_list else (tot, None)
 
     # ---- per frame
+    def draw_cached(self, target, mcx, mcy, clon, clat, coslat, mscale, pane, target_wh):
+        """draw(), but a map that stands still is drawn once into its own texture and
+        then only copied: redrawing every mesh is most of the GPU work of a frame.
+        `target` is the render texture the caller is drawing into (left and re-entered
+        for the one frame that fills the cache). Anything moving or loading draws live."""
+        args = (mcx, mcy, clon, clat, coslat, mscale, pane, target_wh)
+        key = args + (self.mode,)
+        if key != self._still_key or self.ready or self.pending or self._still_off:
+            self._still_key = key; self._still_ok = False
+            return self.draw(*args)
+        rl = self.rl
+        if not self._still_ok:
+            if self._still is None or self._still_wh != target_wh:
+                self._drop_still()
+                tex = rl.load_render_texture(int(target_wh[0]), int(target_wh[1]))
+                if not tex.id:                           # no GPU memory: keep drawing live
+                    self._still_off = True
+                    return self.draw(*args)
+                self._still = tex; self._still_wh = target_wh
+            rl.end_texture_mode()
+            try:
+                rl.begin_texture_mode(self._still)
+                rl.clear_background(rl.Color(4, 7, 11, 255))   # the background the caller draws under the map
+                self._lab_t = 0.0                        # labels chosen for exactly this view
+                self.draw(*args)
+            finally:
+                rl.end_texture_mode()
+                rl.begin_texture_mode(target)
+            if not self.ok: return
+            self._still_ok = not (self.ready or self.pending)
+        x0, y0, x1, y1 = (int(v) for v in pane)
+        # a plain copy (no blending), so the result is the same picture draw() gives
+        rl.rl_draw_render_batch_active(); rl.rl_disable_color_blend()
+        try:
+            rl.draw_texture_rec(self._still.texture,
+                                rl.Rectangle(x0, int(target_wh[1]) - y1, x1 - x0, -(y1 - y0)),
+                                rl.Vector2(x0, y0), rl.WHITE)
+        finally:
+            rl.rl_draw_render_batch_active(); rl.rl_enable_color_blend()
+
+    def _drop_still(self):
+        if self._still is not None:
+            try: self.rl.unload_render_texture(self._still)
+            except Exception: pass
+        self._still = None; self._still_ok = False
+
     def draw(self, mcx, mcy, clon, clat, coslat, mscale, pane, target_wh):
         """Draw the map into the current render target. pane = (x0, y0, x1, y1) px."""
         if not self.ok: return
@@ -996,6 +1044,7 @@ class WmpMap:
         for k in list(self.gpu):
             self._unload(k)
         rl = self.rl
+        self._drop_still()
         try:
             if self.font is not None:
                 rl.unload_font(self.font); self.font = None

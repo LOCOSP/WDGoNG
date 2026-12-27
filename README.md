@@ -143,7 +143,7 @@ for serial / GPIO / raw-socket access.
 | **+ / −** · **0** | map zoom in / out · reset to DISTRICT (zoom-out stops when the map fills the screen) |
 | **H** | expand ⇄ shrink the 433 Hunter / Capture panel |
 | **`` ` ``** or **L** · **P** | loot screen · captured-credentials screen |
-| **G** · **F** | FIELD view · fullscreen toggle |
+| **G** · **F** | view: map → radar → clean · fullscreen toggle |
 | **S** | hard **STOP** — halt every scan / attack / radio at once |
 | **U** · **ESC** | game-update screen · quit prompt (power modules off / leave / restore) |
 
@@ -389,6 +389,11 @@ choose which radio serves what, or let `auto` keep the ESP32 as primary.
   more), so the gear recognises its own in the field — using a **rotating, privacy-preserving
   identity**: devices can tell "this is WDGW" without exposing who you are or letting anyone
   track a specific person.
+- **Device Watch** — listens for Bluetooth devices in the background while the game runs and
+  recognises trackers, drones (Remote ID), camera glasses, cameras, Flipper Zero, beacons,
+  headphones, phones and more. It warns about a tracker that is away from its owner or travels
+  with you, helps you find it (`H`, warmer / colder) and can ask it to ring (`R`). It pauses by
+  itself when another feature needs Bluetooth. `O` on its screen turns it off.
 
 ### WDGWars online — ADDONS
 
@@ -584,6 +589,11 @@ account, everything stays local. What *can* leave, and exactly when:
 - **Live location** — if you link WDGWars and have a GPS fix, the game sends your current
   coordinates to the WDGWars map **about every 45 seconds** so others can see you, plus
   ADS-B and MeshCore sightings during a sync.
+
+**Device Watch** only listens. It keeps a log of the Bluetooth devices it heard and where in
+`loot/devices.db`; the log is never uploaded, it is part of your own backup file, and old
+entries are deleted. Clear it any time with `C` on the LOG tab. It can be wrong: a guess is
+marked as a hint, likely or certain.
 
 Captured credentials and any other loot stay on the device unless you upload the data
 above. Keep your keys private with `chmod 600 secrets.conf`.
