@@ -297,6 +297,55 @@ def test_damage():
             a = new(); a.feed([r(7)]); ok(a.save(force=True), "damaged at %d: %s" % (cut, a.error)); a.close()
 
 
+def test_toys():
+    """Bluetooth adult toys, from public vendor signatures. Own code, no copied tables."""
+    ok(A.identify(uuids=["5a300001-0023-4bd4-bbd5-a6920e4c5653"]).kind == "toy", "Lovense service")
+    ok(A.identify(uuids=["f000bb03-0451-4000-b000-000000000000"]).kind == "toy", "We-Vibe by its full UUID")
+    for _ti in ("f000aa00-0451-4000-b000-000000000000", "f000ffc0-0451-4000-b000-000000000000", "12345678-0451-4000-b000-000000000000"):
+        ok(A.identify(uuids=[_ti]).kind != "toy", "a Texas Instruments base UUID is NOT a toy: %s" % _ti)
+    ok(A.identify(uuids=["78667579-7b48-43db-b8c5-7928a6b0a335"]).kind == "toy", "Magic Motion service")
+    ok(A.identify(uuids=["d44bc439-abfd-45a2-b575-925416129600"]).kind == "toy", "Youcups service")
+    f = A.identify(uuids=["88f82580-0000-01e6-aace-0002a5d5c51b"]); ok(f.kind == "toy" and f.conf == A.HIGH, "Kiiroo service, sure")
+    f = A.identify("LVS-GravityABCD"); ok(f.kind == "toy" and f.conf == A.MID and "Lovense" in f.label, "Lovense by name")
+    ok(A.identify("ZALO-Queen").kind == "toy" and A.identify("SayberX").kind == "toy", "by distinctive name")
+    ok(A.identify("Max").kind != "toy" and A.identify("Launch").kind != "toy", "a generic name is not guessed")
+    ok(not A.alarm(A.identify(uuids=["5a300001-0023-4bd4-bbd5-a6920e4c5653"])), "a toy never raises an alarm")
+
+
+def test_popups():
+    """A notable device pops a card once; an ordinary one does not; forget clears it."""
+    with tempfile.TemporaryDirectory() as d:
+        t = [1000.0]; a = G.AirLog(os.path.join(d, "x.db"), clock=lambda: 1.7e9 + t[0], mono=lambda: t[0])
+
+        def feed(*rows, pos=None): t[0] += 1; a.feed([dict(x) for x in rows], pos); return a.pops()
+
+        def dev(mac, kind, label, conf=3, state="", x=0):
+            return {"a": mac, "x": x, "r": -60, "k": kind, "l": label, "c": conf, "s": state}
+        cam = dev("02:00:00:00:00:01", "alpr", "Flock camera")
+        toy = dev("02:00:00:00:01:01", "toy", "Lovense toy")
+        phone = dev("40:00:00:00:00:01", "phone", "Phone", conf=2, x=1)
+        owned = dev("02:00:00:00:02:01", "smarttag", "SmartTag", state="owner")
+        lost = dev("02:00:00:00:03:01", "airtag", "AirTag", state="separated")
+        p = feed(cam); ok(len(p) == 1 and p[0][0] == "alert" and p[0][1] == "CAMERA" and "Flock" in p[0][3], "a camera pops as an alarm: %s" % (p,))
+        ok(feed(cam) == [], "the same device does not pop again")
+        p = feed(toy); ok(len(p) == 1 and p[0][0] == "find" and p[0][1] == "ADULT TOY", "a toy pops as a find: %s" % (p,))
+        ok(feed(phone) == [], "an ordinary phone does not pop")
+        ok(feed(owned) == [], "a tag sitting with its owner does not pop")
+        p = feed(lost); ok(len(p) == 1 and p[0][0] == "alert", "a lost tracker pops as an alarm")
+        gl2 = dev("02:00:00:00:04:01", "glasses", "Camera glasses", conf=2)
+        gl3 = dev("02:00:00:00:04:01", "glasses", "Camera glasses", conf=3)
+        p = feed(gl2); ok(p and p[0][0] == "find", "glasses at MID: a quiet find")
+        p = feed(gl3); ok(p and p[0][0] == "alert", "glasses now sure: re-pops louder as an alarm")
+        ok(feed(gl3) == [], "but not a third time")
+        a.forget(); ok(a.pops() == [] and not a.live, "forget empties the queue")
+        # a device that changes its address does not pop a second time
+        a2 = G.AirLog(os.path.join(d, "y.db"), clock=lambda: 1.7e9 + t[0], mono=lambda: t[0])
+        g = lambda mac: {"a": mac, "x": 1, "r": -55, "k": "glasses", "l": "Camera glasses", "c": 3}
+        for _ in range(30): t[0] += 1; a2.feed([g("42:00:00:00:00:01")]); a2.pops()
+        for _ in range(15): t[0] += 1; a2.feed([g("42:00:00:00:00:02")])
+        ok(len(a2.live) == 1 and a2.pops() == [], "a re-addressed find does not pop again"); a2.close()
+
+
 def test_radio():
     """The real manager with fake child processes: who runs when."""
     import json, threading, time
@@ -324,6 +373,7 @@ def test_radio():
         bk._prox_lock = threading.RLock(); bk._loot_lock = threading.RLock(); bk._held_t = 0.0
         bk._term = bk.set_status = lambda *a, **k: None; bk._thread = lambda f, n: f(); bk._app_dir = d
         bk._air = None; bk._air_retry = 0.0; bk._air_pref = None; bk._loot_frozen = False; bk.gps = None
+        bk._air_pops = []; bk._air_popups_pref = None
         bk._wl_mgr = lambda: None; bk._notify_pulse = None; bk._ringing = ("", ""); bk._ring_proc = None; bk._air_near = bk._air_pts = (float("-inf"), [])
         bk._air_file = lambda: os.path.join(d, "cfg", "device_watch")
         try:
@@ -397,6 +447,6 @@ def test_ring_answers():
 
 
 if __name__ == "__main__":
-    for t in (test_trackers, test_others, test_drone, test_garbage, test_log, test_hunt, test_picks_events, test_places, test_points, test_same, test_damage, test_radio,
+    for t in (test_trackers, test_others, test_toys, test_popups, test_drone, test_garbage, test_log, test_hunt, test_picks_events, test_places, test_points, test_same, test_damage, test_radio,
               test_ring_answers): t()
     print("air: %d checks passed" % N[0])

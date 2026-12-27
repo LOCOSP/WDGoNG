@@ -12,6 +12,15 @@ minor versions.
 
 ---
 
+## [0.16.1] — 2026-12-28
+
+### Added
+
+- **Device Watch pop-ups.** When the scanner finds something worth a glance — a camera, a tracker, a drone, camera glasses, a Flipper Zero or a Bluetooth adult toy — a small card now slides in at the top-right telling you what it is, on whatever screen you are on. A short blip comes with a find and a longer one with an alarm (a lost tracker). Each device shows once; the same one under a new address is not repeated. Turn the cards off or on with `P` on the Device Watch screen (they stay off until you turn them back on); muting the game's sounds mutes their blip.
+- **Device Watch now recognises Bluetooth adult toys** (Lovense, We-Vibe, Magic Motion, Kiiroo, Satisfyer and others), by their vendor signatures from public sources. Such a find is discreet: a plain pop-up and a log entry, no alarm and no map marker.
+
+---
+
 ## [0.16.0] — 2026-12-28
 
 ### Added

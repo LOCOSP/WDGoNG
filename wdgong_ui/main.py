@@ -1058,6 +1058,7 @@ def main():
     air_addr = None           # the device whose card is open
     air_hunt = False          # fox hunt for it
     air_wipe = False          # Y/N: empty the log?
+    air_pop_live = []         # Device Watch find pop-ups currently on screen
     air_rows = []             # rows of the open tab
     air_rows_t = 0.0          # when ALERTS / LOG were read from the disk
     air_beep_t = 0.0
@@ -1501,6 +1502,40 @@ def main():
             else:
                 hi = mid - 1
         return s[:lo]
+
+    _POP_COL = {"TRACKER": (255, 70, 70), "CAMERA": (255, 150, 40), "DRONE": (60, 200, 255),
+                "GLASSES": (190, 120, 255), "HACK TOOL": (90, 230, 120), "ADULT TOY": (255, 90, 200)}
+
+    def _draw_air_pops(items, now):
+        """Device Watch find pop-ups: a stack of cards top-right, each sliding in from the
+        edge and fading out, newest on top. Drawn after everything so it floats on any
+        screen. Alarms pulse; the list is trimmed to what is still on screen."""
+        if not items:
+            return
+        items[:] = [p for p in items if now - p["born"] < (7.0 if p["sev"] == "alert" else 4.5)]
+        pw, ph, gap = 304, 48, 8
+        for i, p in enumerate(reversed(items[-4:])):
+            age = now - p["born"]; life = 7.0 if p["sev"] == "alert" else 4.5
+            slide = min(1.0, age / 0.22)
+            a = slide * min(1.0, max(0.0, (life - age) / 0.6))
+            if a <= 0.01:
+                continue
+            rgb = _POP_COL.get(p["cat"], (120, 200, 220))
+            x = int(W - 14 - pw + (1.0 - slide) * (pw + 22))
+            y = 92 + i * (ph + gap)
+            glow = (0.7 + 0.3 * math.sin(now * 6.0)) if p["sev"] == "alert" else 1.0
+            draw_rectangle_rounded(Rectangle(x - 2, y - 2, pw + 4, ph + 4), 0.3, 8,
+                                   C(rgb[0], rgb[1], rgb[2], int(70 * a * glow)))
+            draw_rectangle_rounded(Rectangle(x, y, pw, ph), 0.3, 8, C(12, 17, 25, int(244 * a)))
+            draw_rectangle_rounded(Rectangle(x, y, 5, ph), 0.3, 8, C(rgb[0], rgb[1], rgb[2], int(255 * a)))
+            bx, by = x + 12, y + 9
+            draw_rectangle_rounded(Rectangle(bx, by, 30, 30), 0.3, 8, C(rgb[0], rgb[1], rgb[2], int(46 * a)))
+            text(monoB, p["cat"][:1], bx + 9, by + 5, 22, C(rgb[0], rgb[1], rgb[2], int(255 * a)))
+            tx = x + 52
+            text(monoB, p["cat"], tx, y + 6, 15, C(rgb[0], rgb[1], rgb[2], int(255 * a)))
+            text(monoB, clip_px(monoB, p["title"] or p["label"], 17, pw - 66), tx, y + 24, 17,
+                 C(232, 240, 248, int(255 * a)))
+
     def halo(x, y, col, layers=((20, 26), (12, 34)), batched=False):
         # batched=True: caller already opened a BLEND_ADDITIVE batch and will close
         # it, so we skip the per-call begin/end (each blend-mode switch flushes the
@@ -1965,6 +2000,21 @@ def main():
             if _snd is not None:
                 try: play_sound(_snd)
                 except Exception: pass
+        # Device Watch: a notable find pops a card (and a short blip; alarms already
+        # blipped above via consume_notify, so only quiet finds blip here)
+        for _pp in bk.air_pops():
+            if not bk.air_popups():
+                continue
+            air_pop_live.append({"sev": _pp[0], "cat": _pp[1], "label": _pp[2],
+                                 "title": _pp[3], "why": _pp[4], "born": t})
+            if _pp[0] == "find" and not _cue and not bk.is_muted():
+                _fs = sounds.get("pip")       # a short blip; skip it if an alarm just rang
+                if _fs is not None:
+                    try:
+                        set_sound_volume(_fs, 0.8); set_sound_pitch(_fs, 1.0)   # the hunter leaves these changed
+                        play_sound(_fs)
+                    except Exception: pass
+        del air_pop_live[:-5]
         # Collect a finished background ADS-B job (load or KML export). Assign the
         # loaded tracks only if the player is still on the session they asked about.
         if loot_adsb_busy and _adsb_job.get("done"):
@@ -2733,6 +2783,7 @@ def main():
                         air_tab = (air_tab + (1 if is_key_pressed(KEY_RIGHT) else -1)) % 3
                         comp_sel = 0; air_rows = []; air_rows_t = 0.0
                     if is_key_pressed(KEY_O): bk.air_toggle()
+                    if is_key_pressed(KEY_P): bk.air_popups_toggle()
                     if is_key_pressed(KEY_C) and air_tab == 2: air_wipe = True
                     if air_tab == 0:
                         # the cursor stays on its device while the order changes
@@ -5718,8 +5769,8 @@ def main():
             _aw, _ac = bk.air_state(); _ac = {"ok": SUCCESS, "warn": WARN}.get(_ac, DIM)
             text(monoB, _aw, W - 24 - tw(monoB, _aw, 18), 14, 18, _ac)
             _d = _air.live.get(air_addr) if _air and air_addr is not None else None
-            _hint = "[ARROWS] tab / select   [ENTER] details   [O] on/off%s   [ESC] back" % (
-                "   [C] clear log" if air_tab == 2 else "")
+            _hint = "[ARROWS] tab/select   [ENTER] details   [O] on/off   [P] pop-ups %s   [ESC] back%s" % (
+                "on" if bk.air_popups() else "OFF", "   [C] clear log" if air_tab == 2 else "")
             if air_addr is not None and air_hunt:
                 _hint = "[H] stop the hunt   [ESC] back"
                 _v, _df, _word = _air.trend(air_addr) if _air else (None, 0.0, "SILENT")
@@ -7889,6 +7940,7 @@ def main():
                 _draw_hunt_panel(True)
             elif "grab433" in _hm:
                 _draw_grab_panel(True)
+        _draw_air_pops(air_pop_live, t)
         frame_end(_scaled)
         if (active_extra is not None or hack_prog > 0 or shot
                 or typing or menu_open or comp_screen or uvk5_screen     # keys typed fast

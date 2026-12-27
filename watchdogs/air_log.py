@@ -28,6 +28,7 @@ AWAY_S = 600.0               # a watched device is announced again after this ab
 AGAIN_S = 6 * 3600           # the same device is announced again after this
 ALERT_GAP_S = 60.0           # at most one announcement in this time
 MAP_FIXED = ("alpr", "camera")                      # stay where they are: on the map for KEEP_KNOWN
+POPUP_KINDS = set(air_id.TRACKERS) | {"drone", "glasses", "alpr", "camera", "hacker", "toy"}
 MAP_MOVING = ("drone", "glasses", "hacker")         # on the map for a day, so are lost trackers
 MAP_DAY, MAP_MAX = 86400, 300
 # One device, many addresses: phones, tags and glasses change theirs every few minutes.
@@ -56,7 +57,7 @@ def metres(a, b) -> float:
 class Device:
     __slots__ = ("addr", "random", "kind", "label", "name", "state", "conf", "extra", "first", "pos_rssi",
                  "last", "seen", "rssi", "best", "pos", "hist", "places", "since", "visits", "dirty", "why", "back",
-                 "born", "joined")
+                 "born", "joined", "popped", "pop_sev")
 
     def __init__(self, addr, random, wall, mono):
         self.addr, self.random = addr, random
@@ -71,6 +72,7 @@ class Device:
         self.visits, self.dirty = 1, True
         self.why = ()                            # reasons for the recognition
         self.born, self.joined = mono, False     # first heard now / took over another address
+        self.popped, self.pop_sev = False, ""    # has a pop-up been shown for it, at which level
         self.back = True                         # has just appeared (or come back)
 
     def sign(self) -> tuple:
@@ -92,6 +94,8 @@ class AirLog:
         self._told = {}                          # addr -> monotonic time of its announcement
         self._told_last = float("-inf")
         self._told_sign = {}                     # sign() of announced changing devices -> last heard
+        self._pops = []                          # notable first sightings, drained by pops()
+        self._popped_sign = {}                   # sign() of popped changing devices -> last shown
         self._now = {}                           # old address -> the one it goes by now
         self._drones = {}                        # Remote ID -> address (a drone may use several)
         self._gone = []                          # (old, new) address, to be changed in the log
@@ -299,7 +303,7 @@ class AirLog:
     def forget(self) -> bool:
         """The player wants an empty log. What they chose to watch or ignore stays."""
         self.live.clear(); self._told.clear(); self._events = []; self._gone = []
-        self._now.clear(); self._drones.clear(); self._told_sign.clear()
+        self._now.clear(); self._drones.clear(); self._told_sign.clear(); self._pops = []; self._popped_sign.clear()
         for junk in (self.path + ".bad",):
             try:
                 os.unlink(junk)
@@ -327,7 +331,7 @@ class AirLog:
     def feed(self, batch, pos=None):
         """batch: [{a: address, x: random address?, r: dBm, n: name, k, l, c, s, e}], pos:
         (lat, lon, +-m) now or None. Returns announcements [(kind, title, text)], usually none."""
-        wall, mono, news = self.clock(), self.mono(), []
+        wall, mono, news, touched = self.clock(), self.mono(), [], {}
         for b in batch:
             try:
                 addr, rssi = str(b["a"]).upper()[:17], int(b["r"])
@@ -386,7 +390,8 @@ class AirLog:
                 d.pos, d.pos_rssi = (pos[0], pos[1], pos[2] if len(pos) > 2 else None), rssi
             d.best = max(d.best, rssi)
             item = self._announce(d, pos, mono)
-            if item:
+            touched[d] = item                    # pop it up only after _join, so a device
+            if item:                             # that just changed its address is not popped twice
                 news.append(item)
                 if len(self._events) < EVENTS_MAX:
                     self._events.append((int(wall), d.addr) + item
@@ -394,6 +399,11 @@ class AirLog:
             d.back = False
         self._join(mono)
         self._drop(mono, 600.0)
+        for d, item in touched.items():
+            if self.live.get(d.addr) is d:       # survived the join (not merged into another)
+                pop = self._pop_for(d, item, mono)
+                if pop:
+                    self._pops.append(pop)
         self.save(force=bool(news))
         return news
 
@@ -447,6 +457,8 @@ class AirLog:
         """`old` was the same device as `d`: one entry, one history, one choice."""
         self.live.pop(old.addr, None)
         d.first, d.visits, d.dirty = min(d.first, old.first), max(d.visits, old.visits), True
+        if old.popped and not d.popped:
+            d.popped, d.pop_sev = True, old.pop_sev
         d.hist = sorted(old.hist + d.hist)
         d.best = max(d.best, old.best)
         if old.pos and (d.pos is None or old.pos_rssi > d.pos_rssi):
@@ -470,6 +482,47 @@ class AirLog:
     def _drop(self, mono, age):
         for a in [a for a, d in self.live.items() if mono - d.seen > age and (not d.dirty or age < 600.0)]:
             del self.live[a]
+
+    def _pop_for(self, d, item, mono):
+        """One pop-up per device, when it first becomes worth showing on the screen: a
+        notable kind recognised (not a tracker sitting with its owner), or anything the
+        game announces (alarm, a device you watch, a tracker travelling with you). A quiet
+        find that later alarms or starts following pops once more, louder. A changing
+        address is matched by its signature, so the same device under a new address does
+        not pop again. Returns (sev, category, label, title, why, addr) or None."""
+        loud = (bool(item) and item[0] in ("tracker", "follow")) or air_id.alarm(
+            air_id.Found(d.kind, d.label, d.conf, d.state, d.extra))
+        sign = d.sign() if self._changing(d) and d.kind not in air_id.TRACKERS else None
+        if d.popped:                             # this very device was shown; it may grow louder
+            if sign is not None:
+                self._popped_sign[sign] = mono
+            if loud and d.pop_sev != "alert":
+                d.pop_sev = "alert"
+                return self._pop(d, "alert")
+            return None
+        if sign is not None and mono - self._popped_sign.get(sign, float("-inf")) < SAME_S:
+            self._popped_sign[sign] = mono        # the same kind under a new address: already shown
+            return None
+        notable = (d.conf >= air_id.MID and d.kind in POPUP_KINDS
+                   and not (d.kind in air_id.TRACKERS and d.state == air_id.OWNER))
+        if not (notable or item):
+            return None
+        d.popped = True
+        d.pop_sev = "alert" if loud else "find"
+        if sign is not None:
+            self._popped_sign[sign] = mono
+            if len(self._popped_sign) > 1000:
+                self._popped_sign = {k: v for k, v in self._popped_sign.items() if mono - v < SAME_S}
+        return self._pop(d, d.pop_sev)
+
+    def _pop(self, d, sev):
+        return (sev, air_id.KINDS.get(d.kind, "DEVICE"), d.label or air_id.KINDS.get(d.kind, ""),
+                d.title(), (d.why[0] if d.why else ""), d.addr)
+
+    def pops(self) -> list:
+        """Drain the notable first sightings since the last call, for the screen."""
+        out, self._pops = self._pops, []
+        return out
 
     def _announce(self, d, pos, mono):
         pick = self.picks.get(d.addr)

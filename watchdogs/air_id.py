@@ -34,7 +34,7 @@ KINDS = {                                      # order = how interesting it is o
     "airtag": "TRACKER", "findmy": "TRACKER", "smarttag": "TRACKER", "findhub": "TRACKER",
     "tile": "TRACKER", "chipolo": "TRACKER", "tracker": "TRACKER",
     "drone": "DRONE", "glasses": "GLASSES", "alpr": "CAMERA", "camera": "CAMERA",
-    "hacker": "HACK TOOL", "module": "MODULE", "wdg": "PLAYER", "beacon": "BEACON",
+    "hacker": "HACK TOOL", "toy": "ADULT TOY", "module": "MODULE", "wdg": "PLAYER", "beacon": "BEACON",
     "audio": "AUDIO", "wearable": "WEARABLE", "phone": "PHONE", "computer": "COMPUTER",
     "input": "INPUT", "device": "DEVICE",
 }
@@ -216,6 +216,49 @@ _VR = ("quest", "oculus")
 _CARRIED = ("audio", "phone", "computer", "wearable")
 
 
+# Bluetooth adult toys, from the public Buttplug device-config (facts only: vendor
+# service UUIDs and advertised-name prefixes). Distinctive 128-bit services are reliable;
+# names are a weaker clue. Recognising one never raises an alarm and it gets no map marker.
+# vendor-OWN suffixes only - never a shared chip base. (The Texas Instruments base
+# f000xxxx-0451-4000-b000-000000000000 was deliberately NOT used: countless TI SensorTags
+# and dev boards share it; a We-Vibe is matched by its full UUID below instead.)
+_TOY_UUID_SUFFIX = (
+    "-4bd4-bbd5-a6920e4c5653",       # Lovense (the prefix varies, this tail does not)
+    "-110c-478b-b74b-6f403b364a9c",  # MysteryVibe
+    "-aace-0002a5d5c51b",            # Kiiroo v2 family
+    "-4c16-4ba7-977a-d394920e13a3",  # Kiiroo v2.1 vibrator / OhMiBod
+    "-63ec-4b7f-8ce7-712efd55b90e",  # Vorze SA
+)
+_TOY_UUID_FULL = ("d44bc439-abfd-45a2-b575-925416129600",       # Youcups
+                  "02962ac9-e86f-4094-989d-231d69995fc2",       # Kiiroo v2
+                  "f000bb03-0451-4000-b000-000000000000")       # We-Vibe (full: bb03 is theirs)
+_TOY_UUID_HEAD = ("78667579",)                                   # Magic Motion
+# distinctive advertised-name beginnings (generic words left out to avoid false guesses)
+_TOY_NAMES = (
+    ("lvs-", "Lovense toy"),
+    ("smart mini vibe", "Magic Motion toy"), ("mv crescendo", "MysteryVibe toy"),
+    ("vibratissimo", "Vibratissimo toy"), ("vx001_", "Youou toy"), ("aogu ble", "PrettyLove toy"),
+    ("realov", "Realov toy"), ("zalo-", "Zalo toy"), ("sayberx", "SayberX toy"),
+    ("love_nuts", "LoveNuts toy"), ("bodikang", "TwerkingButt"), ("twerking", "TwerkingButt"),
+    ("picobong", "Picobong toy"),
+    ("vorzepiston", "Vorze toy"), ("cycsa", "Vorze toy"), ("ufosa", "Vorze toy"),
+    ("bach smart", "Vorze toy"), ("wb-zdb", "Muse toy"), ("wb-tdd", "Muse toy"), ("cliona", "Kiiroo toy"),
+)
+
+
+def _toy(low, uuids) -> "Found":
+    """An adult toy, by a vendor service UUID (sure) or a distinctive name (likely)."""
+    for u in uuids:
+        u = str(u).lower()
+        if (u in _TOY_UUID_FULL or any(u.endswith(s) for s in _TOY_UUID_SUFFIX)
+                or any(u.startswith(h) for h in _TOY_UUID_HEAD)):
+            return Found("toy", "Adult toy", HIGH, UNKNOWN, None)
+    for start, label in _TOY_NAMES:
+        if low.startswith(start):
+            return Found("toy", label, MID, UNKNOWN, None)
+    return None
+
+
 def identify(name="", mfr=None, sdata=None, uuids=(), appearance=0) -> Found:
     """The best explanation of one advertisement. mfr: {company id: bytes}, sdata:
     {uuid: bytes}, uuids: advertised service uuids. Never raises on odd input.
@@ -238,6 +281,9 @@ def identify(name="", mfr=None, sdata=None, uuids=(), appearance=0) -> Found:
     for start, what in _NAMES:
         if low.startswith(start):
             clue("name", Found(*what, UNKNOWN, None), "name '%s'" % name.strip()[:16])
+    clue("service" if any(str(u).lower() in _TOY_UUID_FULL or str(u).lower().endswith(s)
+                          for u in uuids for s in _TOY_UUID_SUFFIX) else "name",
+         _toy(low, uuids), "an adult-toy signature")
     nums = {short_uuid(u) for u in uuids}
     if len(nums & _RAVEN) >= 2:
         clue("service", Found("alpr", "Raven acoustic sensor", MID, UNKNOWN, None), "its set of services")

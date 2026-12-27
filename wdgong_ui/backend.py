@@ -250,6 +250,8 @@ class Backend:
         self._air = None                # device watch: AirLog
         self._air_pts = (float("-inf"), [])
         self._air_retry = 0.0
+        self._air_pops = []             # notable finds waiting for the UI to show
+        self._air_popups_pref = None    # show pop-ups on a find? on unless switched off
         self._air_pref = None
         self._ringing = ("", "")        # (address, answer) of the tracker being rung
         self._ring_proc = None
@@ -6713,6 +6715,37 @@ class Backend:
         self._thread(self._air_apply, "airwatch")
         self._term("[WATCH] device watch " + ("ON" if on else "OFF"), "ok")
 
+    def _popups_file(self) -> str:
+        return os.path.join(os.path.expanduser("~/.watchdogs"), "device_watch_popups")
+
+    def air_popups(self) -> bool:
+        """Show a pop-up card when a notable device is found? On unless switched off."""
+        if self._air_popups_pref is None:
+            try:
+                with open(self._popups_file()) as f:
+                    self._air_popups_pref = f.read().strip() != "0"
+            except OSError:
+                self._air_popups_pref = True
+        return self._air_popups_pref
+
+    def air_popups_toggle(self) -> bool:
+        on = self._air_popups_pref = not self.air_popups()
+        try:
+            os.makedirs(os.path.dirname(self._popups_file()), exist_ok=True)
+            with open(self._popups_file(), "w") as f:
+                f.write("1" if on else "0")
+        except OSError as exc:
+            self._term("[WATCH] choice not saved: %s" % exc, "warn")
+        if not on:
+            self._air_pops = []
+        self._term("[WATCH] find pop-ups " + ("ON" if on else "OFF"), "ok")
+        return on
+
+    def air_pops(self) -> list:
+        """Drain the notable finds the screen has not shown yet."""
+        out, self._air_pops = self._air_pops, []
+        return out
+
     def _air_apply(self) -> None:
         p = self._mgr("prox")
         if p is None:
@@ -6766,6 +6799,9 @@ class Backend:
             pass
         with self._loot_lock:                    # a restore closes the log under it
             news = air.feed(batch, pos)
+            found = air.pops()
+        if found:
+            self._air_pops = (self._air_pops + found)[-24:]
         for kind, title, text in news:
             self._term("[WATCH] " + (text if text.startswith(title) else "%s: %s" % (title, text)), "warn")
             self.set_status(text[:1].upper() + text[1:])
