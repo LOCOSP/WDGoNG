@@ -12,6 +12,20 @@ minor versions.
 
 ---
 
+## [0.16.2] - 2026-12-28
+
+### Changed
+- Device Watch find pop-ups are now a large panel in the right third of the map
+  area, with an animated per-category illustration (camera, tracker, drone,
+  camera glasses, Flipper, BLE toy) and full live info: device name, why it was
+  recognised, a signal meter, a GPS-tag marker, confidence dots, a LOST flag for
+  a separated tracker, and a countdown. The panel is information only: a footer
+  points to where to act on the device (ADDONS > Device Watch > NEARBY) and
+  lists the actions available there ([H] guide / fox hunt, and [R] ring for a
+  separated tracker). [P] still toggles the pop-ups on or off.
+
+---
+
 ## [0.16.1] — 2026-12-28
 
 ### Added

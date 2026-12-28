@@ -6746,6 +6746,26 @@ class Backend:
         out, self._air_pops = self._air_pops, []
         return out
 
+    def air_find(self, addr):
+        """Full live details of a found device for its pop-up panel, or None if it has
+        gone out of range. `addr` is the address at find time; it may have changed."""
+        from watchdogs import air_id
+        a = self._air
+        if a is None:
+            return None
+        d = a.live.get(a.current(addr))
+        if d is None:
+            return None
+        try:
+            _v, _df, near = a.trend(d.addr)
+        except Exception:
+            near = ""
+        return {"cat": air_id.KINDS.get(d.kind, "DEVICE"), "kind": d.kind, "title": d.title(),
+                "label": d.label, "why": list(d.why), "state": d.state, "rssi": d.rssi,
+                "conf": d.conf, "near": near, "gps": d.pos is not None,
+                "lost": d.kind in air_id.TRACKERS and d.state == air_id.SEPARATED,
+                "can_ring": self.air_can_ring(d)}
+
     def _air_apply(self) -> None:
         p = self._mgr("prox")
         if p is None:

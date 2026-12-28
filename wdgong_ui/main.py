@@ -1506,35 +1506,282 @@ def main():
     _POP_COL = {"TRACKER": (255, 70, 70), "CAMERA": (255, 150, 40), "DRONE": (60, 200, 255),
                 "GLASSES": (190, 120, 255), "HACK TOOL": (90, 230, 120), "ADULT TOY": (255, 90, 200)}
 
+    # --- Device Watch find-panel artwork -------------------------------------
+    # Each _art_* draws a recognizable vector illustration of the found hardware,
+    # centred on (cx, cy) in a ~2*s box, animated by `now`, faded by alpha a (0..1).
+    # rgb is the category accent; every alpha/channel is wrapped in int() so no
+    # float ever reaches C() (a float colour channel crashes raylib on the uConsole).
+    def _art_camera(cx, cy, s, rgb, now, a, lost=False):
+        r, g, b = rgb
+        bw, bh = int(s * 1.7), int(s * 1.05)
+        bx, byy = cx - bw // 2, cy - bh // 2
+        # viewfinder bump on top of the body
+        draw_rectangle(bx + int(bw * 0.16), byy - int(s * 0.24), int(bw * 0.3), int(s * 0.26),
+                       C(26, 34, 46, int(235 * a)))
+        draw_rectangle_rounded(Rectangle(bx, byy, bw, bh), 0.22, 8, C(24, 32, 44, int(238 * a)))
+        lr = int(s * 0.46)
+        draw_circle(cx, cy, lr, C(12, 18, 26, int(242 * a)))
+        draw_circle(cx, cy, int(lr * 0.56), C(r, g, b, int(55 * a)))
+        draw_circle(cx, cy, int(lr * 0.3), C(r, g, b, int(185 * a)))
+        draw_circle_lines(cx, cy, lr, C(r, g, b, int(225 * a)))
+        # a scanning ring sweeping out of the lens
+        t = (now * 0.9) % 1.0
+        draw_circle_lines(cx, cy, int(lr * 0.4 + t * lr * 1.4), C(r, g, b, int(185 * a * (1.0 - t))))
+        # blinking record LED on the body corner
+        blink = 0.5 + 0.5 * math.sin(now * 6.0)
+        draw_circle(bx + bw - int(s * 0.22), byy + int(s * 0.24), int(s * 0.1) + 1,
+                    C(255, 60, 60, int((70 + 150 * blink) * a)))
+
+    def _art_tracker(cx, cy, s, rgb, now, a, lost=False):
+        r, g, b = (255, 70, 70) if lost else rgb
+        for k in range(3):                                   # expanding radar pings
+            t = ((now * 0.8) + k / 3.0) % 1.0
+            draw_circle_lines(cx, cy, int(s * 0.3 + t * s * 1.25), C(r, g, b, int(170 * a * (1.0 - t))))
+        draw_circle(cx, cy, int(s * 0.5), C(236, 239, 243, int(236 * a)))   # white tag disc
+        draw_circle_lines(cx, cy, int(s * 0.5), C(r, g, b, int(225 * a)))
+        draw_circle(cx, cy, int(s * 0.17), C(r, g, b, int(205 * a)))        # logo dot
+        if lost:
+            draw_circle_lines(cx, cy, int(s * 0.5) + 2, C(255, 70, 70, int(200 * a)))
+
+    def _art_drone(cx, cy, s, rgb, now, a, lost=False):
+        r, g, b = rgb
+        arm = int(s * 0.6)
+        for dx, dy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+            ex, ey = cx + dx * arm, cy + dy * arm
+            draw_line_ex(Vector2(float(cx), float(cy)), Vector2(float(ex), float(ey)), 4.0,
+                         C(r, g, b, int(195 * a)))
+            rot = int(s * 0.33)
+            ang = (now * 720.0 * (1 if dx * dy > 0 else -1)) % 360.0
+            draw_circle_lines(ex, ey, rot, C(r, g, b, int(55 * a)))         # rotor disc hint
+            draw_ring(Vector2(float(ex), float(ey)), float(rot - 3), float(rot), ang, ang + 110, 16,
+                      C(r, g, b, int(205 * a)))                            # two spinning blades
+            draw_ring(Vector2(float(ex), float(ey)), float(rot - 3), float(rot), ang + 180, ang + 290, 16,
+                      C(r, g, b, int(205 * a)))
+            draw_circle(ex, ey, int(s * 0.09) + 1, C(28, 38, 52, int(238 * a)))  # hub
+        draw_rectangle_rounded(Rectangle(cx - int(s * 0.26), cy - int(s * 0.2), int(s * 0.52), int(s * 0.4)),
+                               0.4, 8, C(30, 40, 54, int(240 * a)))         # body
+        draw_circle(cx, cy, int(s * 0.1), C(r, g, b, int(205 * a)))
+
+    def _art_glasses(cx, cy, s, rgb, now, a, lost=False):
+        r, g, b = rgb
+        lr = int(s * 0.4)
+        off = int(s * 0.52)
+        for sgn in (-1, 1):
+            draw_circle(cx + sgn * off, cy, lr, C(18, 24, 34, int(232 * a)))
+            draw_circle_lines(cx + sgn * off, cy, lr, C(r, g, b, int(225 * a)))
+        draw_line_ex(Vector2(float(cx - off + lr), float(cy)), Vector2(float(cx + off - lr), float(cy)),
+                     3.0, C(r, g, b, int(225 * a)))                         # bridge
+        draw_line_ex(Vector2(float(cx - off - lr), float(cy)),
+                     Vector2(float(cx - off - lr - int(s * 0.42)), float(cy - int(s * 0.18))), 3.0,
+                     C(r, g, b, int(185 * a)))                              # temples
+        draw_line_ex(Vector2(float(cx + off + lr), float(cy)),
+                     Vector2(float(cx + off + lr + int(s * 0.42)), float(cy - int(s * 0.18))), 3.0,
+                     C(r, g, b, int(185 * a)))
+        blink = 0.5 + 0.5 * math.sin(now * 5.0)                            # recording dot
+        draw_circle(cx + off, cy - int(lr * 0.55), int(s * 0.1) + 1,
+                    C(255, 60, 60, int((70 + 150 * blink) * a)))
+
+    def _art_hacker(cx, cy, s, rgb, now, a, lost=False):
+        r, g, b = rgb
+        bw, bh = int(s * 1.05), int(s * 1.5)
+        bx, byy = cx - bw // 2, cy - bh // 2
+        draw_rectangle_rounded(Rectangle(bx, byy, bw, bh), 0.18, 8, C(234, 238, 243, int(236 * a)))  # white shell
+        draw_rectangle_rounded(Rectangle(bx, byy, bw, int(bh * 0.14)), 0.6, 6, C(r, g, b, int(220 * a)))  # accent top
+        sw, sh = int(bw * 0.76), int(bh * 0.42)                            # dot-matrix screen
+        sxx, syy = cx - sw // 2, byy + int(bh * 0.22)
+        draw_rectangle(sxx, syy, sw, sh, C(150, 200, 120, int(232 * a)))
+        t = (now * 0.8) % 1.0                                              # scan line
+        ly = syy + int(t * sh)
+        draw_line(sxx, ly, sxx + sw, ly, C(40, 70, 30, int(200 * a)))
+        draw_circle(sxx + int(sw * 0.36), syy + int(sh * 0.4), 2, C(30, 50, 25, int(230 * a)))   # dolphin eyes
+        draw_circle(sxx + int(sw * 0.62), syy + int(sh * 0.4), 2, C(30, 50, 25, int(230 * a)))
+        draw_ring(Vector2(float(cx), float(syy + int(sh * 0.56))), float(sw * 0.11), float(sw * 0.11 + 2),
+                  20, 160, 12, C(30, 50, 25, int(220 * a)))                # dolphin smile
+        draw_circle(cx, byy + int(bh * 0.8), int(s * 0.14), C(r, g, b, int(205 * a)))  # round button
+
+    def _art_toy(cx, cy, s, rgb, now, a, lost=False):
+        # Deliberately abstract + discreet: a neutral pink pulsing BLE wave glyph.
+        r, g, b = 255, 120, 200
+        for k in range(3):
+            t = ((now * 0.7) + k / 3.0) % 1.0
+            draw_circle_lines(cx, cy, int(s * 0.25 + t * s * 1.1), C(r, g, b, int(150 * a * (1.0 - t))))
+        pulse = 0.5 + 0.5 * math.sin(now * 3.0)
+        draw_circle(cx, cy, int(s * 0.3 + s * 0.05 * pulse), C(r, g, b, int(200 * a)))
+        draw_circle(cx, cy, int(s * 0.15), C(255, 205, 232, int(220 * a)))
+
+    def _art_chip(cx, cy, s, rgb, now, a, lost=False):
+        r, g, b = rgb
+        sz = int(s * 0.95)
+        draw_rectangle_rounded(Rectangle(cx - sz // 2, cy - sz // 2, sz, sz), 0.14, 8,
+                               C(24, 32, 44, int(238 * a)))
+        for i in range(3):                                                 # pins down each side
+            py = cy - int(sz * 0.3) + int(sz * 0.3 * i)
+            for sgn in (-1, 1):
+                draw_rectangle(cx + sgn * (sz // 2) - (0 if sgn < 0 else -1), py, int(s * 0.18), 3,
+                               C(r, g, b, int(150 * a)))
+        pulse = 0.5 + 0.5 * math.sin(now * 3.0)
+        draw_circle_lines(cx, cy, int(sz * 0.3 + sz * 0.18 * pulse), C(r, g, b, int(150 * a * (1.0 - pulse))))
+        # bluetooth rune in the middle
+        rw, rh = s * 0.3, s * 0.48
+        pts = [(cx - rw, cy - rh / 2), (cx + rw, cy + rh / 2), (cx, cy + rh),
+               (cx, cy - rh), (cx + rw, cy - rh / 2), (cx - rw, cy + rh / 2)]
+        for i in range(len(pts) - 1):
+            draw_line_ex(Vector2(float(pts[i][0]), float(pts[i][1])),
+                         Vector2(float(pts[i + 1][0]), float(pts[i + 1][1])), 2.0, C(r, g, b, int(220 * a)))
+
+    def _art_for(kind, cat):
+        k = (kind or "").lower()
+        if k in ("alpr", "camera") or cat == "CAMERA":
+            return _art_camera
+        if k in ("airtag", "findmy", "smarttag", "findhub", "tile", "chipolo", "tracker") or cat == "TRACKER":
+            return _art_tracker
+        if k == "drone" or cat == "DRONE":
+            return _art_drone
+        if k == "glasses" or cat == "GLASSES":
+            return _art_glasses
+        if k == "hacker" or cat == "HACK TOOL":
+            return _art_hacker
+        if k == "toy" or cat == "ADULT TOY":
+            return _art_toy
+        return _art_chip
+
     def _draw_air_pops(items, now):
-        """Device Watch find pop-ups: a stack of cards top-right, each sliding in from the
-        edge and fading out, newest on top. Drawn after everything so it floats on any
-        screen. Alarms pulse; the list is trimmed to what is still on screen."""
+        """Device Watch find panel: one LARGE window in the right ~1/3 of the MAP area
+        showing the newest device the background BLE scanner found, with an animated
+        vector illustration of the hardware and full live info. Slides in from the right,
+        holds, then fades/slides out; alerts pulse. The list is trimmed every frame so it
+        can never grow, and the newest survivor drives the panel. Robust: never raises."""
         if not items:
             return
-        items[:] = [p for p in items if now - p["born"] < (7.0 if p["sev"] == "alert" else 4.5)]
-        pw, ph, gap = 304, 48, 8
-        for i, p in enumerate(reversed(items[-4:])):
-            age = now - p["born"]; life = 7.0 if p["sev"] == "alert" else 4.5
-            slide = min(1.0, age / 0.22)
-            a = slide * min(1.0, max(0.0, (life - age) / 0.6))
+        items[:] = [p for p in items if now - p["born"] < (7.0 if p.get("sev") == "alert" else 4.5)]
+        if not items:
+            return
+        _top, _bot = 64, 514
+        pw = 410
+        px = W - 14 - pw
+        py = _top + 10
+        ph = _bot - _top - 20                                   # ~430, fits inside the map
+        try:
+            p = items[-1]
+            sev = p.get("sev", "find")
+            age = now - p.get("born", now)
+            life = 7.0 if sev == "alert" else 4.5
+            slide = min(1.0, max(0.0, age / 0.25))
+            ease = 1.0 - (1.0 - slide) ** 3                     # ease-out for the slide-in
+            fade = min(1.0, max(0.0, (life - age) / 0.6))
+            a = slide * fade
             if a <= 0.01:
-                continue
-            rgb = _POP_COL.get(p["cat"], (120, 200, 220))
-            x = int(W - 14 - pw + (1.0 - slide) * (pw + 22))
-            y = 92 + i * (ph + gap)
-            glow = (0.7 + 0.3 * math.sin(now * 6.0)) if p["sev"] == "alert" else 1.0
-            draw_rectangle_rounded(Rectangle(x - 2, y - 2, pw + 4, ph + 4), 0.3, 8,
-                                   C(rgb[0], rgb[1], rgb[2], int(70 * a * glow)))
-            draw_rectangle_rounded(Rectangle(x, y, pw, ph), 0.3, 8, C(12, 17, 25, int(244 * a)))
-            draw_rectangle_rounded(Rectangle(x, y, 5, ph), 0.3, 8, C(rgb[0], rgb[1], rgb[2], int(255 * a)))
-            bx, by = x + 12, y + 9
-            draw_rectangle_rounded(Rectangle(bx, by, 30, 30), 0.3, 8, C(rgb[0], rgb[1], rgb[2], int(46 * a)))
-            text(monoB, p["cat"][:1], bx + 9, by + 5, 22, C(rgb[0], rgb[1], rgb[2], int(255 * a)))
-            tx = x + 52
-            text(monoB, p["cat"], tx, y + 6, 15, C(rgb[0], rgb[1], rgb[2], int(255 * a)))
-            text(monoB, clip_px(monoB, p["title"] or p["label"], 17, pw - 66), tx, y + 24, 17,
-                 C(232, 240, 248, int(255 * a)))
+                return
+            x = int(px + (1.0 - ease) * (pw + 40))              # slide in from the right edge
+
+            info = None
+            try:
+                info = bk.air_find(p.get("addr", ""))
+            except Exception:
+                info = None
+            g = info if isinstance(info, dict) else {}
+            cat = g.get("cat") or p.get("cat") or "DEVICE"
+            kind = g.get("kind", "")
+            title = g.get("title") or p.get("title") or p.get("label") or cat
+            why = g.get("why")
+            if not isinstance(why, list):
+                wy = p.get("why")
+                why = [wy] if wy else []
+            rssi = g.get("rssi")
+            near = g.get("near", "")
+            conf = int(g.get("conf", 0) or 0)
+            lost = bool(g.get("lost", False))
+            gps = bool(g.get("gps", False))
+            canring = bool(g.get("can_ring", False))
+            rgb = _POP_COL.get(cat, (120, 200, 220))
+            r, g0, b = rgb
+
+            pulse = (0.6 + 0.4 * math.sin(now * 7.0)) if sev == "alert" else 1.0
+            # outer glow / border (urgent pulse on alerts)
+            draw_rectangle_rounded(Rectangle(x - 3, py - 3, pw + 6, ph + 6), 0.06, 10,
+                                   C(r, g0, b, int(90 * a * pulse)))
+            draw_rectangle_rounded(Rectangle(x, py, pw, ph), 0.06, 10, C(12, 17, 25, int(246 * a)))
+            draw_rectangle_rounded(Rectangle(x, py, 6, ph), 0.5, 8, C(r, g0, b, int(255 * a)))  # left edge
+            draw_rectangle_lines_ex(Rectangle(x, py, pw, ph), 1, C(r, g0, b, int(110 * a * pulse)))
+
+            ix = x + 22                                         # inner left margin
+            iw = pw - 40                                        # inner content width
+
+            # header: category (colored) + severity tag + "+N more" badge
+            text(monoB, cat, ix, py + 14, 24, C(r, g0, b, int(255 * a)))
+            tag = "ALERT" if sev == "alert" else "FIND"
+            tagc = (255, 70, 70) if sev == "alert" else (r, g0, b)
+            text(monoB, tag, x + pw - 20 - int(tw(monoB, tag, 15)), py + 20, 15,
+                 C(tagc[0], tagc[1], tagc[2], int(230 * a)))
+            n = len(items)
+            if n > 1:
+                badge = "+%d more" % (n - 1)
+                text(monoB, badge, x + pw - 20 - int(tw(monoB, badge, 13)), py + 40, 13,
+                     C(159, 176, 195, int(220 * a)))
+            draw_rectangle(ix, py + 48, iw, 1, C(r, g0, b, int(90 * a)))
+
+            # artwork (centred ~150px band under the header)
+            acx, acy = x + pw // 2, py + 48 + 85
+            try:
+                _art_for(kind, cat)(acx, acy, 72, rgb, now, a, lost)
+            except Exception:
+                pass
+
+            # title / label, large and clipped to the panel
+            ty = py + 48 + 170
+            text(monoB, clip_px(monoB, title, 22, iw), ix, ty, 22, C(232, 240, 248, int(255 * a)))
+            ty += 34
+
+            # up to two "why" reason lines
+            for line in [w for w in why if w][:2]:
+                text(monoB, clip_px(monoB, str(line), 15, iw), ix, ty, 15, C(159, 176, 195, int(235 * a)))
+                ty += 22
+            ty += 6
+
+            # signal strength bars from rssi (closer = more bars)
+            text(monoB, "SIGNAL", ix, ty, 14, C(92, 107, 125, int(220 * a)))
+            nb = 0 if rssi is None else max(0, min(5, int((rssi + 95) / 13)))
+            bx0 = ix + int(tw(monoB, "SIGNAL ", 14)) + 6
+            for i in range(5):
+                bh = 6 + i * 4
+                on = i < nb
+                draw_rectangle(bx0 + i * 12, ty + 22 - bh, 8, bh,
+                               C(r, g0, b, int((235 if on else 55) * a)))
+            if rssi is not None:
+                text(monoB, "%d dBm" % int(rssi), bx0 + 5 * 12 + 10, ty + 4, 14,
+                     C(159, 176, 195, int(220 * a)))
+            if near:
+                text(monoB, str(near), ix, ty + 30, 15, C(r, g0, b, int(235 * a)))
+            ty += 54
+
+            # GPS tag, confidence dots, and a LOST flag
+            gcol = (90, 230, 120) if gps else (92, 107, 125)
+            text(monoB, "GPS " + ("OK" if gps else "--"), ix, ty, 14,
+                 C(gcol[0], gcol[1], gcol[2], int(230 * a)))
+            cdx = ix + int(tw(monoB, "GPS OK  ", 14)) + 10
+            for i in range(3):
+                draw_circle(cdx + i * 14, ty + 8, 4, C(r, g0, b, int((230 if i < conf else 55) * a)))
+            if lost:
+                lp = 0.5 + 0.5 * math.sin(now * 8.0)
+                text(monoB, "LOST", x + pw - 20 - int(tw(monoB, "LOST", 16)), ty - 2, 16,
+                     C(255, 70, 70, int((160 + 95 * lp) * a)))
+
+            # footer: where/how to handle this device (the pop-up is info only; actions
+            # live in the Device Watch screen). Anchored just above the countdown bar.
+            fy = py + ph - 74
+            draw_rectangle(ix, fy, iw, 1, C(r, g0, b, int(70 * a)))
+            text(monoB, "HANDLE IN DEVICE WATCH", ix, fy + 8, 13, C(92, 107, 125, int(220 * a)))
+            text(monoB, clip_px(monoB, "ADDONS > Device Watch > NEARBY", 13, iw), ix, fy + 24, 13,
+                 C(r, g0, b, int(220 * a)))
+            acts = "[H] guide to it" + ("   [R] make it ring" if canring else "")
+            text(monoB, clip_px(monoB, acts, 14, iw), ix, fy + 42, 14, C(232, 240, 248, int(235 * a)))
+
+            # countdown bar along the bottom (remaining life)
+            rem = max(0.0, min(1.0, (life - age) / life))
+            draw_rectangle(ix, py + ph - 16, iw, 4, C(40, 52, 66, int(220 * a)))
+            draw_rectangle(ix, py + ph - 16, int(iw * rem), 4, C(r, g0, b, int(235 * a)))
+        except Exception:
+            return
 
     def halo(x, y, col, layers=((20, 26), (12, 34)), batched=False):
         # batched=True: caller already opened a BLEND_ADDITIVE batch and will close
@@ -2006,7 +2253,7 @@ def main():
             if not bk.air_popups():
                 continue
             air_pop_live.append({"sev": _pp[0], "cat": _pp[1], "label": _pp[2],
-                                 "title": _pp[3], "why": _pp[4], "born": t})
+                                 "title": _pp[3], "why": _pp[4], "addr": _pp[5], "born": t})
             if _pp[0] == "find" and not _cue and not bk.is_muted():
                 _fs = sounds.get("pip")       # a short blip; skip it if an alarm just rang
                 if _fs is not None:
