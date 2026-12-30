@@ -12,6 +12,20 @@ minor versions.
 
 ---
 
+## [0.16.3] - 2026-12-30
+
+### Fixed
+- Chat and status text now render Polish and European letters (ł ą ę ś ć ż …),
+  dashes and punctuation as real glyphs. Every font is baked with an extended
+  codepoint set (ASCII + Latin-1 + Latin Extended-A + common punctuation)
+  instead of ASCII-only, which previously drew `?` for anything outside ASCII.
+- Incoming WDGWars / mesh messages are sanitised to a single line before
+  drawing: embedded newlines and control characters no longer let one message
+  overdraw the next row, and a codepoint with no glyph degrades to `·` rather
+  than `?`. The local input bar is unchanged (already ASCII-filtered).
+
+---
+
 ## [0.16.2] - 2026-12-28
 
 ### Changed

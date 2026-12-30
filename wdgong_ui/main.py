@@ -152,6 +152,50 @@ import wdgo_extras_hub   # EXTRAS hub client (signed index, checksum-verified in
 W, H = 1280, 720
 
 
+# --- Font glyph coverage -----------------------------------------------------
+# Every TTF is baked with this codepoint set (load_font_ex below), so chat,
+# status and mesh text render Polish/European letters and our punctuation as
+# real glyphs instead of the "?" raylib draws for an unbaked codepoint. Keep
+# _FONT_CP_LIST (ordered, for baking) and _FONT_CPS (set, for the display
+# fallback) in step.
+_FONT_CP_LIST = (
+    list(range(0x20, 0x7F))        # ASCII printable
+    + list(range(0xA0, 0x100))     # Latin-1 Supplement (Western European, ° ± × ÷ § µ ·)
+    + list(range(0x100, 0x180))    # Latin Extended-A (Polish + most of Europe)
+    + [0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015,   # hyphen/dashes – —
+       0x2018, 0x2019, 0x201C, 0x201D,                   # ' ' " "
+       0x2022, 0x2026, 0x2192, 0x2713, 0x20AC])          # • … → ✓ €
+_FONT_CPS = frozenset(_FONT_CP_LIST)
+_FALLBACK_CH = "\u00b7"            # neutral middle dot (0xB7, baked) for unknown glyphs
+
+
+def _disp(s):
+    """Make an UNTRUSTED/incoming string safe to draw on ONE line.
+
+    - collapses every C0/C1 control char and whitespace run (incl. embedded
+      newlines/tabs that would otherwise spill onto the next chat row) to a
+      single space, trimmed;
+    - replaces any codepoint not baked into the fonts with a neutral '·' so a
+      stray emoji/CJK degrades gracefully instead of rendering as '?'.
+    Pure printable-ASCII text (the common case, and already-filtered local
+    input) returns unchanged via the fast path."""
+    s = str(s)
+    if s.isascii() and s.isprintable():
+        return s
+    out = []
+    gap = False
+    for ch in s:
+        o = ord(ch)
+        if o <= 0x20 or o == 0x7F or 0x80 <= o <= 0x9F:   # control / whitespace -> collapse
+            gap = True
+            continue
+        if gap and out:
+            out.append(" ")
+        gap = False
+        out.append(ch if o in _FONT_CPS else _FALLBACK_CH)
+    return "".join(out)
+
+
 _COLORS = {}
 
 
@@ -644,12 +688,21 @@ def main():
             _ld["done"] = True
     _bt = threading.Thread(target=_bootload, name="bootload", daemon=True); _bt.start()
 
+    # Extended glyph coverage baked into every font. pyray marshals an `int *`
+    # argument, so the Python list becomes an ffi int[] cast to int* (passing the
+    # array directly makes the wrapper take its address -> wrong type). _cp_buf is
+    # kept referenced so it outlives every load_font_ex call below (a GC'd buffer
+    # bakes 0 glyphs and silently falls back to ASCII).
+    _cp_buf = _rl_raw.ffi.new("int[]", _FONT_CP_LIST)
+    _cp_ptr = _rl_raw.ffi.cast("int *", _cp_buf)
+    _cp_n = len(_FONT_CP_LIST)
+
     _plogo = None
     _plp = os.path.join(A, "boot", "logo.png")
     if os.path.isfile(_plp):
         _plogo = load_texture(_plp); set_texture_filter(_plogo, TEXTURE_FILTER_BILINEAR)
     _pfp = os.path.join(A, "ChakraPetch-Bold.ttf")
-    _pf = load_font_ex(_pfp, 46, None, 0) if os.path.isfile(_pfp) else get_font_default()
+    _pf = load_font_ex(_pfp, 46, _cp_ptr, _cp_n) if os.path.isfile(_pfp) else get_font_default()
     set_texture_filter(_pf.texture, TEXTURE_FILTER_BILINEAR)
     _plw = measure_text_ex(_pf, "INITIALIZING...", 46, 3).x   # widest form -> stable left edge
     _pf0 = 0
@@ -714,7 +767,7 @@ def main():
 
     def font(name, size):
         p = os.path.join(A, name)
-        f = load_font_ex(p, size, None, 0) if os.path.isfile(p) else get_font_default()
+        f = load_font_ex(p, size, _cp_ptr, _cp_n) if os.path.isfile(p) else get_font_default()
         set_texture_filter(f.texture, TEXTURE_FILTER_BILINEAR)
         return f
     disp = font("ChakraPetch-SemiBold.ttf", 48); dispB = font("ChakraPetch-Bold.ttf", 48)
@@ -4482,7 +4535,7 @@ def main():
         stx = bk.status()
         if stx:
             scol = SUCCESS if any(k in stx.lower() for k in ("found", "ready", "started", "live", "done")) else ICE
-            _stx = "> " + stx[:56]
+            _stx = _disp("> " + stx[:56])   # status may carry backend text (em-dash, control chars)
             draw_rectangle(mapx0 + 16, by0 + 30, int(tw(monoB, _stx, 16)) + 12, 26, C(5, 8, 13, 200))
             text(monoB, _stx, mapx0 + 20, by0 + 34, 16, scol)
         if not field and bk.scan_count() > 0:
@@ -7855,7 +7908,10 @@ def main():
             for i, (d, txt, kind) in enumerate(mlog[start:end]):
                 ry = ltop + i * lh
                 col = mcol.get(kind, TXT)
-                text(mono, clip_px(mono, mpre.get(kind, "  ") + txt, 18, _logr), lx0, ry, 18, col)
+                # _disp(): incoming chat is never ASCII-filtered, so strip embedded
+                # newlines/control chars (one entry must stay one visual row, or it
+                # overdraws the next) and fall back for unbaked glyphs.
+                text(mono, clip_px(mono, mpre.get(kind, "  ") + _disp(txt), 18, _logr), lx0, ry, 18, col)
             if msg_scroll > 0:
                 text(mono, "SCROLL +%d (DOWN to catch up)" % msg_scroll, W - 320, ltop, 14, WARN)
             # input bar
@@ -7959,6 +8015,8 @@ def main():
         # MeshCore radio toast (incoming mesh message) — not while the chat window is
         # open (you already see the message in the thread, the toast would be redundant)
         _toast = bk.mc_bubble_active()
+        if _toast:
+            _toast = _disp(_toast)          # incoming mesh text -> one safe line
         if _toast and not msg_screen:
             tw0 = int(min(560, tw(mono, _toast, 18) + 120)); tx0 = (W - tw0) // 2; ty0 = by0 + 20
             draw_rectangle(tx0, ty0, tw0, 56, C(10, 16, 24, 245))
