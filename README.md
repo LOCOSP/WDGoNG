@@ -378,6 +378,17 @@ choose which radio serves what, or let `auto` keep the ESP32 as primary.
   background; if nothing is configured the radio idles, and if the rail is off nothing
   mesh-related starts. The rail itself is switched in **SYSTEM › LoRa** (like GPS and SDR);
   opening Mesh Messaging with it off asks to power it first.
+
+  > **Meshtastic on uConsole CM5 + AIO v2 — `meshtasticd` won't start?** Native Meshtastic
+  > needs the `meshtasticd` daemon (the game only talks to it; it doesn't install or configure
+  > it). On a CM5 with the HackerGadgets AIO v2, the vendor config
+  > `/etc/meshtasticd/config.d/aio-v2-sx1262.yaml` ships a `CS: 0` line. `meshtasticd` reads that
+  > as **GPIO0**, which the kernel already holds (I²C ID_SD), and dies on
+  > `gpiod_line_request_reconfigure_lines: Assertion 'request' failed`. The real chip-select for
+  > `spidev1.0` is GPIO18, driven by the kernel, so the `CS` entry is redundant — comment it out
+  > and the daemon starts: `sudo sed -i 's/^\(\s*\)CS: 0/\1# CS: 0/' /etc/meshtasticd/config.d/aio-v2-sx1262.yaml`.
+  > (MeshCore is unaffected — it drives the SX1262 directly and doesn't use `meshtasticd`.)
+  > Thanks to **qpens** for the diagnosis.
 - **WDGWars Chat** ([Reticulum](https://reticulum.network) / LXMF, over the TCP hub or LoRa).
 - **RTL-SDR tools** — **ADS-B Radar** (live aircraft + track log + KML export), **433 MHz
   Scanner**, **Emergency Radio** (fire VHF / police TETRA detector), **433 Hunter** (fox-hunt
