@@ -12,6 +12,39 @@ minor versions.
 
 ---
 
+## [0.17.0] - 2026-12-31
+
+### Added
+- **Reply to a specific message in WDGWars #general.** Up/Down now move a
+  selection cursor over the chat entries (the whole message, including its
+  wrapped lines, highlights). Enter on a selected message with an empty input
+  arms a reply; the quoted message is previewed above the input, and sending
+  prepends a one-line `↪ author: quote…` so the context travels with the reply.
+- **@mention from a message.** Ctrl+N on the selected message inserts
+  `@author`, taking the real author from the message body (hub-relayed
+  #general lines arrive under the `WDGWars` bridge name, so the author is
+  parsed out of the text rather than the sender field).
+- **Mesh picker jumps straight to a running chat.** Opening Mesh Messaging
+  while a stack is already up now goes directly to the conversation instead of
+  re-asking for the stack; Ctrl+R in the chat re-opens the picker (both
+  MeshCore and Meshtastic).
+
+### Fixed
+- **#general messages parked on the propagation node now arrive.** The game
+  only ever set the propagation node for *sending*; it now also pulls queued
+  messages from it (shortly after connecting and every ~150 s) and re-announces
+  its delivery address over TCP (~every 15 min and after a reconnect), so a
+  message the hub stored on the node instead of delivering directly is fetched
+  rather than silently missed.
+- **Long chat messages wrap instead of being cut off.** Entries longer than the
+  panel width now flow onto indented continuation lines (capped, with an
+  ellipsis) rather than being clipped at the right edge; incoming control
+  characters can no longer overrun the next line.
+- The `↪` glyph is baked into the chat font, so reply quotes (ours and the
+  web client's) render instead of degrading to a dot.
+
+---
+
 ## [0.16.4] - 2026-12-31
 
 ### Fixed

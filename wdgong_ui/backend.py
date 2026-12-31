@@ -5793,8 +5793,11 @@ class Backend:
             self._wd = None
         return self._wd
 
-    def _wd_on_message(self, nick, text):
-        self.wd_log.append(("in", "%s: %s" % (nick, text), "in"))
+    def _wd_on_message(self, nick, text, channel=True):
+        kind = "in" if channel else "dm"   # private DMs tagged so reply/@ can't quote them to #general
+        self.wd_log.append((kind, "%s: %s" % (nick, text), kind))
+        if len(self.wd_log) > 300:          # cap on APPEND: a busy #general with a
+            self.wd_log = self.wd_log[-300:]  # quiet terminal must not grow it unbounded
         try:                                  # persist WDGWars chat (was UI-only -> lost on exit)
             self.ensure_session()
             if self.loot:
@@ -5810,6 +5813,8 @@ class Backend:
         try:
             wd.send(text)
             self.wd_log.append(("out", "%s: %s" % (getattr(wd, "nick", "you"), text), "out"))
+            if len(self.wd_log) > 300:
+                self.wd_log = self.wd_log[-300:]
             try:                              # persist our own outgoing chat too
                 self.ensure_session()
                 if self.loot:

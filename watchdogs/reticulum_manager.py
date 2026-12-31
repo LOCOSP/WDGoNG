@@ -55,6 +55,8 @@ RELAY_HASH = bytes.fromhex("ddcd11421ae8b01d4fc58368c3038208")
 GROUP_APP = "wdgwars"
 GROUP_ASPECT = "general"
 RX_PART_TTL_S = 300.0  # an open (k/n) set older than this is abandoned
+MAX_MSG_CHARS = 1200   # cap any inbound message: a hostile ultra-long line must
+                       # not stall word-wrap/render or bloat memory downstream
 GROUP_MAX = 150       # keep to one packet (opportunistic ≤~159B); longer → relay only
 
 TCP_HOST = "rns.wdgwars.pl"
@@ -105,7 +107,7 @@ class ReticulumManager:
         self._tx_counter = 0
 
         # App-set callbacks (fired from the bg thread — must only enqueue)
-        self._on_message: Optional[Callable[[str, str], None]] = None
+        self._on_message: Optional[Callable[[str, str, bool], None]] = None
         self._on_delivered: Optional[Callable[[int], None]] = None
         self._on_failed: Optional[Callable[[int], None]] = None
         self._on_status: Optional[Callable[[str], None]] = None
@@ -425,7 +427,7 @@ class ReticulumManager:
                 self._rx_seen = self._rx_seen[-32:]
             log.info("GROUP RX (direct mesh, no gateway): %r", content[:80])
             if self._on_message:
-                self._on_message("gen", content)
+                self._on_message("gen", content[:MAX_MSG_CHARS], True)
         except Exception as exc:
             log.warning("GROUP inbound parse failed: %s", exc)
 
@@ -524,9 +526,10 @@ class ReticulumManager:
                 if n > 1 and 1 <= k <= n:
                     self._reassemble(src, title, k, n, body)
                     return
-            nick = title or (src.hex()[:8] if src else "????")
+            nick = (title or (src.hex()[:8] if src else "????"))[:48]
             if self._on_message:
-                self._on_message(nick, content)
+                self._on_message(nick, content[:MAX_MSG_CHARS],
+                                 src in (RELAY_HASH, HUB_HASH))
         except Exception as exc:
             log.warning("inbound parse failed: %s", exc)
 
@@ -542,13 +545,14 @@ class ReticulumManager:
         Open sets also expire (RX_PART_TTL_S) so a lost tail is not completed
         by an unrelated later message."""
         sid = src.hex()[:16]
-        nick = title or (sid[:8] if sid else "????")
+        nick = (title or (sid[:8] if sid else "????"))[:48]
         now = time.monotonic()
+        chan = src in (RELAY_HASH, HUB_HASH)   # a chunked msg inherits its source channel
         self._rx_parts = [p for p in self._rx_parts
                           if p["next"] and now - p["t"] <= RX_PART_TTL_S]
         rivals = [p for p in self._rx_parts if p["sid"] == sid and p["n"] == n]
         if k == 1:
-            entry = {"sid": sid, "nick": nick, "n": n, "next": 2, "text": body,
+            entry = {"sid": sid, "nick": nick, "n": n, "next": 2, "text": body[:MAX_MSG_CHARS],
                      "t": now, "flag": ""}
             if rivals:                          # two sets open at once -> ambiguous
                 entry["flag"] = "ambiguous"
@@ -562,7 +566,7 @@ class ReticulumManager:
                 if len(cands) > 1:
                     for c in cands:
                         c["flag"] = c["flag"] or "ambiguous"
-                p["text"] += body
+                p["text"] = (p["text"] + body)[:MAX_MSG_CHARS]
                 p["t"] = now
                 p["next"] = k + 1 if k < n else 0
                 if p["next"] == 0:
@@ -578,13 +582,13 @@ class ReticulumManager:
                         if len(self._rx_seen) > 32:
                             self._rx_seen = self._rx_seen[-32:]
                         if self._on_message:
-                            self._on_message(p["nick"], text)
+                            self._on_message(p["nick"], text[:MAX_MSG_CHARS], chan)
                     self._rx_parts.remove(p)
             else:
                 # Lost part 1 (or out of order) — keep as a flagged partial.
                 if k < n:
                     self._rx_parts.append({"sid": sid, "nick": nick, "n": n,
-                                           "next": k + 1, "text": body, "t": now,
+                                           "next": k + 1, "text": body[:MAX_MSG_CHARS], "t": now,
                                            "flag": "partial"})
         if len(self._rx_parts) > 12:
             self._rx_parts = [p for p in self._rx_parts[-12:]]
