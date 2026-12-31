@@ -14,6 +14,7 @@ import json
 import math
 import os
 import random
+import re
 import stat
 import sys
 import time
@@ -164,7 +165,7 @@ _FONT_CP_LIST = (
     + list(range(0x100, 0x180))    # Latin Extended-A (Polish + most of Europe)
     + [0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015,   # hyphen/dashes – —
        0x2018, 0x2019, 0x201C, 0x201D,                   # ' ' " "
-       0x2022, 0x2026, 0x2192, 0x2713, 0x20AC])          # • … → ✓ €
+       0x2022, 0x2026, 0x2192, 0x21AA, 0x2713, 0x20AC])   # • … → ↪ ✓ €
 _FONT_CPS = frozenset(_FONT_CP_LIST)
 _FALLBACK_CH = "\u00b7"            # neutral middle dot (0xB7, baked) for unknown glyphs
 
@@ -194,6 +195,42 @@ def _disp(s):
         gap = False
         out.append(ch if o in _FONT_CPS else _FALLBACK_CH)
     return "".join(out)
+
+
+def _flat(s):
+    """Collapse any whitespace / control-char run to single spaces, trimmed.
+    Used to fold a multi-line message into a one-line reply quote."""
+    return re.sub(r"\s+", " ", str(s)).strip()
+
+
+def _wd_author(entry):
+    """Real author of a WDGWars #general log entry = (dir, text, kind).
+
+    Hub-relayed messages arrive as disp == 'WDGWars' with the TRUE author
+    embedded at the start of the body ('author [team]: message', or just
+    'author: message'); dig it out and strip a trailing '[team]' bracket.
+    Other entries (our own 'out', plain lines) keep their display name.
+    Returns None for system ('sys') lines."""
+    _d, text, kind = entry
+    if kind == "sys":
+        return None
+    disp, _, body = text.partition(": ")
+    if disp == "WDGWars" and ": " in body:
+        author = body.split(": ", 1)[0]
+        author = re.sub(r"\s*\[[^\]]*\]\s*$", "", author).strip()
+        return author or disp
+    return disp
+
+
+def _wd_body(entry):
+    """Body of a #general entry = (dir, text, kind), author prefix removed.
+    For a hub-relayed 'WDGWars: author [team]: message' this returns just
+    'message'; for anything else it returns the text after the display name."""
+    _d, text, kind = entry
+    disp, _, body = text.partition(": ")
+    if disp == "WDGWars" and ": " in body:
+        return body.split(": ", 1)[1]
+    return body
 
 
 _COLORS = {}
@@ -894,6 +931,8 @@ def main():
     msg_screen = None        # None | "meshcore" | "wdgwars"
     msg_buf = ""             # compose input
     msg_scroll = 0           # chat scroll offset (lines from bottom)
+    msg_sel = None           # #general only: selected wd_log entry index (None = live tail)
+    msg_reply = None         # #general only: entry index being replied to (None = plain send)
     _chat_wrap = {"key": None, "rows": []}   # cached wrapped chat rows (rebuilt only when the log/width changes, not every frame)
     loot_screen = False      # LOOT DATABASE stats screen
     loot_log_scroll = 0      # scroll offset in the session-log journal
@@ -1202,7 +1241,7 @@ def main():
         """Run a menu item like the OG _execute_item: toggle/stop/send."""
         nonlocal scanning, input_mode, input_item, fleet_import_msg, pending_scan
         nonlocal et_screen, et_mode, et_sel, et_selected, portal_sel, portal_list, et_pending
-        nonlocal msg_screen, msg_buf, msg_scroll, prox_screen, wl_screen, wl_sel, wl_scan
+        nonlocal msg_screen, msg_buf, msg_scroll, msg_sel, msg_reply, prox_screen, wl_screen, wl_sel, wl_scan
         nonlocal uvk5_screen, uvk5_tab, uvk5_sel, uvk5_msg_scroll
         nonlocal uvk5_edit, uvk5_preset_focus, uvk5_scan_cursor
         nonlocal radio_screen, radio_sel
@@ -1243,7 +1282,7 @@ def main():
             # If a stack is already running in the background, jump straight to the
             # live chat; otherwise open the config picker to start one.
             if bk.mesh_running():
-                msg_screen = "mesh"; msg_buf = ""; msg_scroll = 0
+                msg_screen = "mesh"; msg_buf = ""; msg_scroll = 0; msg_sel = None; msg_reply = None
             else:
                 mesh_screen = True; mesh_sel = 0
                 mesh_pick = bk.mesh_stack() or "meshcore"
@@ -1384,10 +1423,11 @@ def main():
         # messenger screens
         if cmd == "_meshcore":
             bk.host_action("_meshcore", None)       # start LoRa + MeshCore
-            msg_screen = "meshcore"; msg_buf = ""; msg_scroll = 0; return True
+            msg_screen = "meshcore"; msg_buf = ""; msg_scroll = 0; msg_sel = None; msg_reply = None; return True
         if cmd == "_wdgwars":
             bk.start_wdgwars()
-            msg_screen = "wdgwars"; msg_buf = ""; msg_scroll = 0; return True
+            msg_screen = "wdgwars"; msg_buf = ""; msg_scroll = 0
+            msg_sel = None; msg_reply = None; return True
         # WDGWars portal upload — push pending loot sessions (background)
         if cmd == "_wdgwars_sync":
             bk.wdgwars_sync(); bk.set_status("WDGWars Sync"); return True
@@ -3003,6 +3043,7 @@ def main():
                 bk.start_mesh(mesh_pick)
                 mesh_screen = False
                 msg_screen = "mesh"; msg_buf = ""; msg_scroll = 0; mc_contacts_panel = False
+                msg_sel = None; msg_reply = None
         if comp_screen and not confirm_quit:       # companion screen keys
             fmenu = [("SubGHz Scan 433 MHz", lambda: bk.flipper_subghz(433920000)),
                      ("SubGHz Scan 868 MHz", lambda: bk.flipper_subghz(868350000)),
@@ -3222,7 +3263,15 @@ def main():
             elif loot_screen:
                 loot_screen = False
             elif msg_screen:
-                msg_screen = None; bk.set_status("")
+                # #general: peel reply, then selection, then close the screen.
+                # mesh/meshcore never set these, so they close in one Esc.
+                if msg_screen not in ("meshcore", "mesh") and msg_reply is not None:
+                    msg_reply = None
+                elif msg_screen not in ("meshcore", "mesh") and msg_sel is not None:
+                    msg_sel = None
+                else:
+                    msg_screen = None; bk.set_status("")
+                    msg_sel = None; msg_reply = None
             elif et_screen == "portal" and et_mode == "twin":
                 et_screen = "net"                       # back to the net picker
             elif et_screen:
@@ -3324,8 +3373,27 @@ def main():
                     msg_buf += chr(ch)
                 ch = get_char_pressed()
             if is_key_pressed(KEY_BACKSPACE): msg_buf = msg_buf[:-1]
-            if is_key_pressed(KEY_UP):   msg_scroll += 1
-            if is_key_pressed(KEY_DOWN): msg_scroll = max(0, msg_scroll - 1)
+            if msg_screen in ("meshcore", "mesh"):
+                # mesh/meshcore keep the plain line-scroll model (UNCHANGED).
+                if is_key_pressed(KEY_UP):   msg_scroll += 1
+                if is_key_pressed(KEY_DOWN): msg_scroll = max(0, msg_scroll - 1)
+            else:
+                # #general: arrows move an ENTRY cursor (msg_sel) over wd_log.
+                # None = live tail. UP from the tail grabs the newest entry;
+                # DOWN past the newest drops back to the tail. The render block
+                # derives msg_scroll so the selected entry stays visible.
+                _wdn = len(bk.wd_log)
+                if is_key_pressed(KEY_UP) and _wdn:
+                    msg_sel = _wdn - 1 if msg_sel is None else max(0, msg_sel - 1)
+                if is_key_pressed(KEY_DOWN) and msg_sel is not None:
+                    msg_sel = None if msg_sel >= _wdn - 1 else msg_sel + 1
+                # Ctrl+N: insert "@<real author> " of the selected entry (120 cap).
+                if _ctrl_down and is_key_pressed(KEY_N) and msg_sel is not None and msg_sel < _wdn:
+                    _nauth = _wd_author(bk.wd_log[msg_sel])
+                    if _nauth:
+                        _nins = "@" + _nauth + " "
+                        if len(msg_buf) + len(_nins) <= 120:
+                            msg_buf += _nins
             if msg_screen in ("meshcore", "mesh") and is_key_pressed(KEY_TAB):
                 mc_contacts_panel = not mc_contacts_panel   # nodes/contacts panel
             if msg_screen == "mesh" and (is_key_pressed(KEY_LEFT) or is_key_pressed(KEY_RIGHT)):
@@ -3362,13 +3430,36 @@ def main():
                 mesh_screen = True; mesh_sel = 0
                 mesh_pick = bk.mesh_stack() or "meshcore"
                 msg_screen = False
-            if is_key_pressed(KEY_ENTER) and msg_buf.strip():
+            if is_key_pressed(KEY_ENTER):
+                _etxt = msg_buf.strip()
                 if msg_screen == "mesh":
-                    (bk.mt_send if bk.mesh_stack() == "meshtastic"
-                     else bk.mc_send)(msg_buf.strip())
-                elif msg_screen == "meshcore": bk.mc_send(msg_buf.strip())
-                else: bk.wd_send(msg_buf.strip())
-                msg_buf = ""; msg_scroll = 0
+                    if _etxt:
+                        (bk.mt_send if bk.mesh_stack() == "meshtastic"
+                         else bk.mc_send)(_etxt)
+                        msg_buf = ""; msg_scroll = 0
+                elif msg_screen == "meshcore":
+                    if _etxt:
+                        bk.mc_send(_etxt); msg_buf = ""; msg_scroll = 0
+                else:
+                    # #general: Enter on an EMPTY buffer with a selection arms a
+                    # reply to that entry; Enter with text sends (quoting the
+                    # replied-to entry if one is armed). The (k/n) split happens
+                    # inside reticulum_manager — send ONE string here.
+                    if not _etxt:
+                        if msg_sel is not None:
+                            msg_reply = msg_sel
+                    else:
+                        if msg_reply is not None and msg_reply < len(bk.wd_log):
+                            _rentry = bk.wd_log[msg_reply]
+                            _quoted = _flat(_wd_body(_rentry))
+                            _q = _quoted[:40] + ("…" if len(_quoted) > 40 else "")
+                            _ra = _wd_author(_rentry) or "?"
+                            send_str = "↪ " + _ra + ": " + _q + "\n" + msg_buf
+                        else:
+                            send_str = msg_buf
+                        bk.wd_send(send_str)
+                        msg_buf = ""; msg_scroll = 0
+                        msg_reply = None; msg_sel = None
         elif et_screen == "net" and not confirm_quit:
             enets = bk.networks()
             if is_key_pressed(KEY_UP):   et_sel = max(0, et_sel - 1)
@@ -7929,8 +8020,11 @@ def main():
             # scrolling reuses the cache (it only moves the window, below).
             _wrap_key = (msg_screen, _logr, len(mlog), mlog[-1] if mlog else None)
             if _chat_wrap["key"] != _wrap_key:
+                # Each visual row carries the index of the LOG ENTRY it came from
+                # (4th tuple field) so #general can highlight every wrapped row of
+                # the selected entry. mesh/meshcore ignore the field.
                 _vrows = []
-                for (d, txt, kind) in mlog:
+                for _eidx, (d, txt, kind) in enumerate(mlog):
                     _mprefix = mpre.get(kind, "  ")
                     _mcolr = mcol.get(kind, TXT)
                     _mpw = tw(mono, _mprefix, 18)
@@ -7941,27 +8035,62 @@ def main():
                         _mlines[-1] = clip_px(mono, _mlines[-1] + "…", 18, _mbw)
                     for _mj, _mln in enumerate(_mlines):
                         if _mj == 0:
-                            _vrows.append((_mprefix + _mln, _mcolr, lx0))
+                            _vrows.append((_mprefix + _mln, _mcolr, lx0, _eidx))
                         else:
-                            _vrows.append((_mln, _mcolr, lx0 + _mpw))
+                            _vrows.append((_mln, _mcolr, lx0 + _mpw, _eidx))
                 _chat_wrap["key"] = _wrap_key
                 _chat_wrap["rows"] = _vrows
             _vrows = _chat_wrap["rows"]
             total_v = len(_vrows)
-            # Clamp scroll so UP can't page past the top; DOWN still catches up to bottom.
-            msg_scroll = min(msg_scroll, max(0, total_v - maxlines))
+            _is_general = msg_screen not in ("meshcore", "mesh")
+            if _is_general:
+                # #general entry-cursor model: None = live tail (pin to the
+                # bottom); a selection pins the view so the chosen entry stays on
+                # screen and a NEW incoming message does not move the highlight
+                # (the entry keeps its index; we only clamp if the log cap drops
+                # old entries). mesh/meshcore keep the plain line-scroll below.
+                if msg_sel is not None and total_v and len(bk.wd_log):
+                    if msg_sel >= len(bk.wd_log):
+                        msg_sel = len(bk.wd_log) - 1
+                    _selrows = [ri for ri, rr in enumerate(_vrows) if rr[3] == msg_sel]
+                    if _selrows:
+                        _r0, _r1 = _selrows[0], _selrows[-1]
+                        if _r1 >= total_v - msg_scroll:                 # below window -> scroll down
+                            msg_scroll = total_v - (_r1 + 1)
+                        if _r0 < (total_v - msg_scroll) - maxlines:     # above window -> scroll up
+                            msg_scroll = total_v - maxlines - _r0
+                    msg_scroll = max(0, min(msg_scroll, max(0, total_v - maxlines)))
+                else:
+                    msg_sel = None
+                    msg_scroll = 0                                      # live tail
+            else:
+                # Clamp scroll so UP can't page past the top; DOWN still catches up to bottom.
+                msg_scroll = min(msg_scroll, max(0, total_v - maxlines))
             end = max(0, total_v - msg_scroll)
             start = max(0, end - maxlines)
             if total_v == 0:
                 text(mono, "no messages yet - type below and press ENTER", lx0, ltop + 6, 18, GHOST)
-            for i, (_rtxt, _rcol, _rx) in enumerate(_vrows[start:end]):
+            for i, (_rtxt, _rcol, _rx, _reidx) in enumerate(_vrows[start:end]):
                 ry = ltop + i * lh
+                if _is_general and msg_sel is not None and _reidx == msg_sel:
+                    draw_rectangle(lx0 - 6, ry - 2, _logr + 12, lh, C(53, 230, 255, 44))
                 text(mono, _rtxt, _rx, ry, 18, _rcol)
             if msg_scroll > 0:
                 text(mono, "SCROLL +%d (DOWN to catch up)" % msg_scroll, W - 320, ltop, 14, WARN)
-            # input bar
-            iby = H - 52
-            draw_rectangle(0, iby, W, 52, C(7, 11, 17, 255)); draw_line(0, iby, W, iby, EDGE)
+            # input bar (raised by a quote strip when a #general reply is armed)
+            _reply_active = _is_general and msg_reply is not None and msg_reply < len(bk.wd_log)
+            iby = H - 52 - (22 if _reply_active else 0)
+            draw_rectangle(0, iby, W, H - iby, C(7, 11, 17, 255)); draw_line(0, iby, W, iby, EDGE)
+            if _reply_active:
+                _rpe = bk.wd_log[msg_reply]
+                _rpq = _flat(_wd_body(_rpe))
+                _rpq = _rpq[:40] + ("…" if len(_rpq) > 40 else "")
+                _rpbar = "↪ re: %s: %s" % (_wd_author(_rpe) or "?", _rpq)
+                text(mono, _disp(_rpbar), 24, iby + 3, 15, DIM)
+                draw_line(0, iby + 22, W, iby + 22, EDGE)
+                _iby = iby + 22            # the compose line sits below the quote strip
+            else:
+                _iby = iby
             prompt = "> "
             _ix = 24 + tw(monoB, prompt, 20)
             cc = "%d/120" % len(msg_buf)
@@ -7972,9 +8101,9 @@ def main():
             _avail = (W - 20 - _ccw - 16) - _ix
             while len(cur) > 1 and tw(mono, cur, 20) > _avail:
                 cur = cur[1:]
-            text(monoB, prompt, 24, iby + 15, 20, tcolr)
-            text(mono, cur, _ix, iby + 15, 20, HI)
-            text(mono, cc, W - 20 - _ccw, iby + 6, 14, DIM)
+            text(monoB, prompt, 24, _iby + 15, 20, tcolr)
+            text(mono, cur, _ix, _iby + 15, 20, HI)
+            text(mono, cc, W - 20 - _ccw, _iby + 6, 14, DIM)
             _mc_live = (msg_screen == "meshcore"
                         or (msg_screen == "mesh" and bk.mesh_stack() == "meshcore"))
             _adv = ("   [^A] advert  [^O] auto:%s" % ("ON" if bk.mc_auto_advert() else "OFF")) if _mc_live else ""
@@ -7982,9 +8111,13 @@ def main():
                 hint2 = "[TAB] nodes   [<>] band   [^T] stack%s   [^R] reconfig   [ENTER] send   [ESC] close" % _adv
             elif msg_screen == "meshcore":
                 hint2 = "[TAB] nodes%s   [^R] reconfig   [ENTER] send   [ESC] close" % _adv
+            elif msg_reply is not None:
+                hint2 = "[ENTER] send reply   [^N] @nick   [ESC] cancel reply"
+            elif msg_sel is not None:
+                hint2 = "[UP/DOWN] select   [^N] @nick   [ENTER] reply   [ESC] deselect"
             else:
-                hint2 = "[ENTER] send   [UP/DOWN] scroll   [ESC] close"
-            text(mono, hint2, W - 20 - tw(mono, hint2, 15), iby + 32, 15, TEAL)
+                hint2 = "[UP/DOWN] select   [ENTER] send   [ESC] close"
+            text(mono, hint2, W - 20 - tw(mono, hint2, 15), _iby + 32, 15, TEAL)
             # nodes side panel ([TAB]) — active stack's nodes (MeshCore or Meshtastic)
             if msg_screen in ("meshcore", "mesh") and mc_contacts_panel:
                 _mtk = (msg_screen == "mesh" and bk.mesh_stack() == "meshtastic")
