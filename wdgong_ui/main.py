@@ -3540,7 +3540,6 @@ def main():
         CL_NLV = 17              # LOD levels, each 2x coarser than the one below
         CL_TPX = 26.0            # target on-screen hex radius in px (amCharts honeycomb)
         CL_CAP = 20000           # max hex cells scanned per frame (pole/zoom-out safety)
-        _SQ3 = 1.7320508075688772
         if not markers_on:
             # layer OFF: no clustering, no selection, no hack target on a hidden layer
             clusters = []; cluster_sel = -1; cluster_drill = False
@@ -5478,8 +5477,8 @@ def main():
                     draw_rectangle(60, _ry + 4, 24, 16, C(_fc.r, _fc.g, _fc.b, 45))
                     draw_rectangle_lines_ex(Rectangle(60, _ry + 4, 24, 16), 1, _fc)
                     _nm = _s["name"]
-                    _disp = _nm[:10] + "   " + _nm[11:].replace("-", ":")
-                    text(monoB, _disp, 98, _ry + 2, 17, HI if _abs == loot_log_sel else (TXT if _s["n"] else DIM))
+                    _dnm = _nm[:10] + "   " + _nm[11:].replace("-", ":")
+                    text(monoB, _dnm, 98, _ry + 2, 17, HI if _abs == loot_log_sel else (TXT if _s["n"] else DIM))
                     _c = _s["counts"]
                     _parts = []
                     for _k, _lab in (("wifi", "wifi"), ("bt", "bt"), ("hs", "hs"),

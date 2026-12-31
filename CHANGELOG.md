@@ -12,6 +12,20 @@ minor versions.
 
 ---
 
+## [0.16.4] - 2026-12-31
+
+### Fixed
+- The game no longer crashes shortly after the system-status (preflight) screen.
+  The 0.16.3 status readout called the module-level `_disp()` text helper, but a
+  local variable of the same name elsewhere in the main loop made Python treat
+  `_disp` as a local throughout `main()`, so the status line raised
+  `UnboundLocalError` the first time a status message was drawn (on ADS-B
+  activation, or at startup when a status was already pending). The local is
+  renamed, a second redundant name-shadow is removed, and a static scan now
+  guards against this whole class of shadowing regression before release.
+
+---
+
 ## [0.16.3] - 2026-12-30
 
 ### Fixed
