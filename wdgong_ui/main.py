@@ -894,6 +894,7 @@ def main():
     msg_screen = None        # None | "meshcore" | "wdgwars"
     msg_buf = ""             # compose input
     msg_scroll = 0           # chat scroll offset (lines from bottom)
+    _chat_wrap = {"key": None, "rows": []}   # cached wrapped chat rows (rebuilt only when the log/width changes, not every frame)
     loot_screen = False      # LOOT DATABASE stats screen
     loot_log_scroll = 0      # scroll offset in the session-log journal
     loot_log_sel = 0         # selected session row in the journal
@@ -1239,8 +1240,13 @@ def main():
             return
         # LoRa Mesh = unified picker (MeshCore/Meshtastic -> region/band -> preset -> chat)
         if cmd == "_lora_mesh":
-            mesh_screen = True; mesh_sel = 0
-            mesh_pick = bk.mesh_stack() or "meshcore"
+            # If a stack is already running in the background, jump straight to the
+            # live chat; otherwise open the config picker to start one.
+            if bk.mesh_running():
+                msg_screen = "mesh"; msg_buf = ""; msg_scroll = 0
+            else:
+                mesh_screen = True; mesh_sel = 0
+                mesh_pick = bk.mesh_stack() or "meshcore"
             return True
         # Session Data manager = the LOOT DATABASE screen (browse / preview / delete)
         if cmd == "_session_data":
@@ -3309,9 +3315,12 @@ def main():
             scanning = False; bk.set_status("pick target network(s)")
 
         if msg_screen and not confirm_quit:
+            _ctrl_down = is_key_down(KEY_LEFT_CONTROL) or is_key_down(KEY_RIGHT_CONTROL)
             ch = get_char_pressed()
             while ch > 0:
-                if 32 <= ch < 127 and len(msg_buf) < 120:
+                # Skip printable chars while Ctrl is held so shortcut letters
+                # (^T/^A/^O/^R) never leak into the message buffer.
+                if 32 <= ch < 127 and len(msg_buf) < 120 and not _ctrl_down:
                     msg_buf += chr(ch)
                 ch = get_char_pressed()
             if is_key_pressed(KEY_BACKSPACE): msg_buf = msg_buf[:-1]
@@ -3344,6 +3353,15 @@ def main():
                     bk.mc_advert()                       # Ctrl+A: announce our node now
                 elif is_key_pressed(KEY_O):
                     bk.mc_toggle_auto_advert()           # Ctrl+O: toggle auto-advert
+            # Ctrl+R: reopen the FULL picker to reconfigure either stack
+            # (region/preset/name/stack). The background radio keeps running;
+            # we only switch which screen is shown.
+            if (msg_screen in ("meshcore", "mesh")
+                    and (is_key_down(KEY_LEFT_CONTROL) or is_key_down(KEY_RIGHT_CONTROL))
+                    and is_key_pressed(KEY_R)):
+                mesh_screen = True; mesh_sel = 0
+                mesh_pick = bk.mesh_stack() or "meshcore"
+                msg_screen = False
             if is_key_pressed(KEY_ENTER) and msg_buf.strip():
                 if msg_screen == "mesh":
                     (bk.mt_send if bk.mesh_stack() == "meshtastic"
@@ -7899,18 +7917,46 @@ def main():
             maxlines = (lbot - ltop) // lh
             # keep the log clear of the nodes side-panel and the screen edge at any size
             _logr = (W - 360 if (msg_screen in ("meshcore", "mesh") and mc_contacts_panel) else W) - lx0 - 16
-            total = len(mlog)
-            end = max(0, total - msg_scroll)
+            # Build a flat list of VISUAL ROWS (text, colour, x) by WRAPPING each log
+            # entry to the log width so nothing is lost off the right edge. _disp()
+            # still sanitises incoming text (strip control chars / fall back glyphs);
+            # wrap_px then splits on real measured width (hard-splitting long words).
+            # Continuation lines are indented to sit under the text after the prefix.
+            _MSG_WRAP_MAX = 8                 # cap rows per entry so one giant msg can't fill the screen
+            # Rebuild the wrapped rows only when the log or layout actually changes
+            # (new message, width/panel toggle, or switching chat). Wrapping all ~300
+            # capped entries every frame would waste measure_text_ex on the CM5;
+            # scrolling reuses the cache (it only moves the window, below).
+            _wrap_key = (msg_screen, _logr, len(mlog), mlog[-1] if mlog else None)
+            if _chat_wrap["key"] != _wrap_key:
+                _vrows = []
+                for (d, txt, kind) in mlog:
+                    _mprefix = mpre.get(kind, "  ")
+                    _mcolr = mcol.get(kind, TXT)
+                    _mpw = tw(mono, _mprefix, 18)
+                    _mbw = max(40, _logr - _mpw)
+                    _mlines = wrap_px(mono, _disp(txt), 18, _mbw)
+                    if len(_mlines) > _MSG_WRAP_MAX:
+                        _mlines = _mlines[:_MSG_WRAP_MAX]
+                        _mlines[-1] = clip_px(mono, _mlines[-1] + "…", 18, _mbw)
+                    for _mj, _mln in enumerate(_mlines):
+                        if _mj == 0:
+                            _vrows.append((_mprefix + _mln, _mcolr, lx0))
+                        else:
+                            _vrows.append((_mln, _mcolr, lx0 + _mpw))
+                _chat_wrap["key"] = _wrap_key
+                _chat_wrap["rows"] = _vrows
+            _vrows = _chat_wrap["rows"]
+            total_v = len(_vrows)
+            # Clamp scroll so UP can't page past the top; DOWN still catches up to bottom.
+            msg_scroll = min(msg_scroll, max(0, total_v - maxlines))
+            end = max(0, total_v - msg_scroll)
             start = max(0, end - maxlines)
-            if total == 0:
+            if total_v == 0:
                 text(mono, "no messages yet - type below and press ENTER", lx0, ltop + 6, 18, GHOST)
-            for i, (d, txt, kind) in enumerate(mlog[start:end]):
+            for i, (_rtxt, _rcol, _rx) in enumerate(_vrows[start:end]):
                 ry = ltop + i * lh
-                col = mcol.get(kind, TXT)
-                # _disp(): incoming chat is never ASCII-filtered, so strip embedded
-                # newlines/control chars (one entry must stay one visual row, or it
-                # overdraws the next) and fall back for unbaked glyphs.
-                text(mono, clip_px(mono, mpre.get(kind, "  ") + _disp(txt), 18, _logr), lx0, ry, 18, col)
+                text(mono, _rtxt, _rx, ry, 18, _rcol)
             if msg_scroll > 0:
                 text(mono, "SCROLL +%d (DOWN to catch up)" % msg_scroll, W - 320, ltop, 14, WARN)
             # input bar
@@ -7933,9 +7979,9 @@ def main():
                         or (msg_screen == "mesh" and bk.mesh_stack() == "meshcore"))
             _adv = ("   [^A] advert  [^O] auto:%s" % ("ON" if bk.mc_auto_advert() else "OFF")) if _mc_live else ""
             if msg_screen == "mesh":
-                hint2 = "[TAB] nodes   [<>] band   [^T] stack%s   [ENTER] send   [ESC] close" % _adv
+                hint2 = "[TAB] nodes   [<>] band   [^T] stack%s   [^R] reconfig   [ENTER] send   [ESC] close" % _adv
             elif msg_screen == "meshcore":
-                hint2 = "[TAB] nodes%s   [ENTER] send   [ESC] close" % _adv
+                hint2 = "[TAB] nodes%s   [^R] reconfig   [ENTER] send   [ESC] close" % _adv
             else:
                 hint2 = "[ENTER] send   [UP/DOWN] scroll   [ESC] close"
             text(mono, hint2, W - 20 - tw(mono, hint2, 15), iby + 32, 15, TEAL)

@@ -297,19 +297,42 @@ class ReticulumManager:
             except Exception as exc:
                 log.warning("announce failed: %s", exc)
 
-            # Main loop: drain outgoing queue, keep alive.
+            # Main loop: drain outgoing queue, keep alive, and (crucially) PULL
+            # inbound traffic that the hub left on the propagation node.
             last_announce = 0.0
+            last_tcp_announce = time.monotonic()  # we announced once just above
+            last_prop_fetch = 0.0                 # 0 -> fetch on the first pass
             while not self._stop_event.is_set():
+                now = time.monotonic()
                 # Announce on LoRa so the relay learns our RF path (and the
                 # route stays pinned to radio, not TCP). 45s not 20s: each
                 # announce is a TX that blacks out RX during the post-TX radio
                 # reconfigure — too-frequent announces cost us inbound frames.
-                if self.lora_active and time.monotonic() - last_announce > 45:
+                if self.lora_active and now - last_announce > 45:
                     try:
                         self._source.announce()
                     except Exception:
                         pass
-                    last_announce = time.monotonic()
+                    last_announce = now
+                # Over TCP, re-announce our delivery address every ~15 min. The hub
+                # delivers #general straight to a known path; after a single failed
+                # direct delivery it falls back to the store-only (propagation-node)
+                # route, so keeping a fresh path makes it try us directly again.
+                elif not self.lora_active and now - last_tcp_announce > 900:
+                    try:
+                        self._source.announce()
+                    except Exception:
+                        pass
+                    last_tcp_announce = now
+                # Pull messages the hub parked on the propagation node. A message
+                # routed via the node only SITS there until we fetch it — a plain
+                # delivery callback never pulls it. Poll every ~2.5 min (and once
+                # right after start) so #general traffic stored while we were away,
+                # or routed via the node, actually shows up. Fetched messages arrive
+                # through the normal delivery callback (_handle_inbound), deduped.
+                if now - last_prop_fetch > 150:
+                    self._fetch_prop()
+                    last_prop_fetch = now
                 try:
                     token, text = self._tx_queue.get(timeout=0.5)
                 except Empty:
@@ -319,6 +342,23 @@ class ReticulumManager:
             log.exception("Reticulum thread crashed: %s", exc)
             self._status(f"Reticulum error: {exc}")
             self.running = False
+
+    def _fetch_prop(self) -> None:
+        """Ask the propagation node to hand us any stored messages for our
+        identity. Safe to call on an interval: LXMF guards its own link-state,
+        requests a path when none is known, and auto-downloads once the path /
+        link comes up. Delivered messages land in _handle_inbound like any other.
+        No-op if the router/identity isn't ready or no prop node is configured."""
+        router = self._router
+        ident = self._identity
+        if router is None or ident is None:
+            return
+        if getattr(router, "outbound_propagation_node", None) is None:
+            return
+        try:
+            router.request_messages_from_propagation_node(ident)
+        except Exception as exc:
+            log.warning("propagation fetch failed: %s", exc)
 
     # --- direct-mesh GROUP channel (#general 1-hop over LoRa) ---------------
     def _setup_group_channel(self) -> None:
